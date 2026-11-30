@@ -705,7 +705,23 @@ three TCP points per side. Then run AssemblyTool mode twice, once per side.
      (`rhino_bar_registry.COLOR_FAILED`, `230, 115, 150`). The bars that need recalculation are
      painted amber. On a bar with several flags the order is pink, then amber, then red on top
      (`ik_check.flag_colours`). Every painted bar is selected.
-  7. Asks **Keep** (Enter) / **CleanAll** / **CleanSelected** (pick bars among the amber and red
+  7. **Base tolerance** (only when asked: right after CheckIK it asks **Skip** (Enter) / **Measure**):
+     for every bar whose saved IK passed 1-6, how far Cindy's base may miss its saved spot before
+     the saved approach, assembled and retreat keyframes (the bar held) come within
+     `config.BASE_NUDGE_CLEARANCE_M` (1 mm, as ResolveCollision) of something or leave their IK
+     branch. Keyframes only: the straight insert and retreat motions between them are not checked.
+     It moves the base along the six pure directions (forward, back, left, right, turning either
+     way) and 32 more spread between them, scaled by the drive's error
+     (`config.BASE_TOLERANCE_SIGMA`, one sigma = 10 mm, 10 mm, 1.5°), and at each moved base follows
+     the saved branch with ResolveCollision's probe (`base_nudge.ChainProbe`; the home pose is
+     checked too, as the monitor sees it (`process_planning.home_check`); the walkable ground is not). The answer is the smallest radius over the
+     directions, to 0.1 sigma, capped at 3 sigma (`core.base_tolerance.certify`; about 40 to 80 bases
+     per bar; between the spread directions a flat limit can be overstated by about 10 %). Printed per bar, e.g. `B52 (step 12): 0.2 sigma (2 mm, or 0.3 deg
+     turning in place); just outside it, at -3 mm forward, +1 mm left, turned +0.0 deg: assembled (M2):
+     right_ur_arm_forearm_link x B52 (0.6 mm)`;
+     bars under `config.BASE_TOLERANCE_WARN_SIGMA` (2 sigma) are named at the end. Nothing is
+     painted or cleaned for it.
+  8. Asks **Keep** (Enter) / **CleanAll** / **CleanSelected** (pick bars among the amber and red
      ones), then the usual three erase toggles. Pink-only bars are not offered.
 - Rule and tolerances: `core/ik_check.py`, `config.IK_CHECK_*`, `config.OWN_TOOL_MIN_GAP_M`. The amber, red
   and pink stay until the next CheckIK (which puts back what it painted over), RSUpdatePreview or

@@ -137,6 +137,10 @@ class BarIKReport:
     #: "assembled: right wrist 1 is 0.36 mm from its tool (needs 1.0 mm)". Free of contact here, but the lab monitor
     #: solves them again at the live base and found contact (B35, 19 Nov 2026): an error, so the bar is stale.
     tight: list = field(default_factory=list)
+    #: The base's tolerance to the drive's error in sigmas (`base_tolerance_of`), None when not measured.
+    tolerance: float = None
+    #: The tolerance in words, with what fails just outside it; or why it could not be measured.
+    tolerance_line: str = ""
 
     @property
     def stale(self) -> bool:
@@ -402,11 +406,139 @@ def check_all(process, store: dict, bar_map: dict, progress=print) -> list:
     return sorted(reports.values(), key=lambda r: (r.seq is None, r.seq))
 
 
+# * ---------------------------------------------------------------------------
+# * Base tolerance: how far Cindy's base may miss before the saved chain breaks
+# * ---------------------------------------------------------------------------
+
+
+def _failure_words(trial, band: float) -> str:
+    """Why a moved base failed, from its `base_nudge.Trial`: a refusal, or the nearest pair and its pose."""
+    from core import base_nudge
+
+    if not trial.allowed:
+        if trial.why == "home":
+            return "the robot, arms at home, hits the scene"
+        return f"{trial.detail or 'the arms'}: {trial.why}" if trial.why in ("reach", "branch") else trial.why
+    role, a, b = trial.nearest() or ("M2", "", "")
+    gap_mm = 1000.0 * trial.distances.get((role, a, b), band)
+    a, b = (part.rsplit("/", 1)[-1] for part in (a, b))  # "robots/cindy/left_ur_arm_forearm_link" -> its link
+    return f"{base_nudge.POSES[role]}: {a} x {b} ({gap_mm:.1f} mm)"
+
+
+def base_tolerance_of(process, store: dict, bar_id: str, base_mm, log=print) -> tuple:
+    """The tolerance of a bar's saved assembly base to the drive's error (`core.base_tolerance.certify`).
+
+    A moved base passes when the saved chain (approach, assembled, retreat; the bar held as the process has it) can be
+    followed there on its own IK branch, every pair the base can change keeps ``config.BASE_NUDGE_CLEARANCE_M``,
+    and the robot with its arms at home does not hit the scene: ResolveCollision's `base_nudge.ChainProbe`, so the
+    branch is followed by Newton's method from the saved joints. Only the three keyframe poses are checked, not the
+    straight motions between them; the walkable ground is not looked at.
+
+    Args:
+        process: The document as a process (with this bar's IK).
+        store: Where the planning worlds are kept.
+        bar_id: E.g. "B52".
+        base_mm: The saved base frame (4, 4), mm.
+
+    Returns:
+        tuple: (`base_tolerance.Tolerance`, the sigma it used (forward mm, sideways mm, turn radians), why the base
+        just outside it fails, or "" when nothing failed).
+
+    Raises:
+        ValueError: When a pose of the chain has no saved joints in the process.
+    """
+    from husky_assembly_tamp.keyframe import dual_arm_ik
+
+    from core import base_nudge, base_tolerance, config, process_planning
+
+    bar = f"bars/{bar_id}"
+    robot_id = process.actions[f"{bar_id}_J"].robot
+    seed = np.asarray(base_mm, dtype=float)
+    mirror, movements = process_planning.keyframe_movements(process, store, bar, log=log)
+    configurations, scenes = {}, {}
+    for role in base_nudge.ROLES:
+        movement = process_planning.movement(process, bar, *process_planning.KEYFRAME_MOVEMENTS[role])
+        joints = movement.target.joints.get(robot_id)
+        if not joints:
+            raise ValueError(f"no saved joints at {base_nudge.POSES[role]}")
+        configurations[role] = mirror.configuration(joints)
+        scenes[role] = process.scene_at(movement)
+    chain = base_nudge.Chain(configurations, {})
+    clearance = float(config.BASE_NUDGE_CLEARANCE_M)
+    band = clearance + 0.005  # pairs farther than this are not listed (they count as `band`)
+    forward_mm, sideways_mm, turn_deg = (float(value) for value in config.BASE_TOLERANCE_SIGMA)
+    sigma = (forward_mm, sideways_mm, float(np.radians(turn_deg)))
+    last_failed = [None]  # the last failing check is always the failing base `certify` reports
+    with mirror.lend() as planner:
+        rcell = planner.client.robot_cell
+        groups = dual_arm_ik.resolve_arm_groups(rcell)
+        arms = [list(rcell.get_configurable_joint_names(group)) for group in groups]
+        moving = base_nudge.base_groups(robot_id, rcell.robot_model, arms, movements["M2"].start_state)
+        probe = base_nudge.ChainProbe(
+            planner, store, robot_id, movements, scenes, chain, seed,
+            snap=lambda point: (np.asarray(point, dtype=float), None),
+            home_check=process_planning.home_check(process, store, bar, log=log),
+            depends=moving.depends, groups=groups, band=band, max_mm=np.inf, max_deg=np.inf,
+            branch_deg=float(config.BASE_NUDGE_MAX_BRANCH_DEG), log=log)
+
+        def check(frame) -> bool:
+            trial = probe(base_nudge.nudge_of(seed, frame, probe.centre_mm, probe.rho_m))
+            if trial.allowed and trial.lowest(band) >= clearance:
+                return True
+            last_failed[0] = trial
+            return False
+
+        result = base_tolerance.certify(seed, check, sigma=sigma)
+    why = ""
+    if result.failing is not None and last_failed[0] is not None:
+        # * Where the failing base stands from the saved one, in the base's own axes, so it can be checked by hand.
+        local = np.linalg.solve(seed, np.asarray(result.failing, dtype=float))
+        turn_deg = float(np.degrees(np.arctan2(local[1, 0], local[0, 0])))
+        why = (f"at {local[0, 3]:+.0f} mm forward, {local[1, 3]:+.0f} mm left, turned {turn_deg:+.1f} deg: "
+               + _failure_words(last_failed[0], band))
+    return result, sigma, why
+
+
+def check_tolerances(process, store: dict, reports, bar_map: dict, progress=print) -> None:
+    """Measure the assembly base's tolerance of every bar with a sound assembly keyframe; fills `BarIKReport.tolerance`.
+
+    A stale bar is skipped: its saved chain no longer fits, so its tolerance would mean nothing.
+
+    Args:
+        process, store: As `check_all`.
+        reports: `check_all`'s reports.
+        bar_map: ``{bar_id: (bar_oid, seq)}`` of the real bars.
+    """
+    import time
+
+    from core import base_tolerance, keyframe_store
+
+    for report in reports:
+        if report.stale or report.bar_id not in bar_map:
+            continue
+        keyframe = keyframe_store.read_assembly_keyframe(bar_map[report.bar_id][0])
+        if keyframe is None:
+            continue
+        progress(f"  measuring the base tolerance of {report.bar_id} (step {report.seq}) ...")
+        started = time.perf_counter()
+        try:
+            result, sigma, why = base_tolerance_of(process, store, report.bar_id, keyframe["base_frame_world_mm"],
+                                                   log=progress)
+        except Exception as exc:  # noqa: BLE001 -- reported, never passed
+            report.tolerance_line = f"could not be measured: {exc}"
+            continue
+        report.tolerance = result.k
+        report.tolerance_line = base_tolerance.words(result.k, sigma) + (f"; just outside it, {why}" if why else "") \
+            + f" [{result.checks} bases, {time.perf_counter() - started:.0f} s]"
+
+
 __all__ = [
     "BarIKReport",
     "axis_angle_deg",
     "base_ground_error",
+    "base_tolerance_of",
     "check_all",
+    "check_tolerances",
     "check_support_keyframe",
     "flag_colours",
     "frame_error",

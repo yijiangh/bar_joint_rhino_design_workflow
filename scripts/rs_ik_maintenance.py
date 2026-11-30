@@ -47,6 +47,17 @@ One button, three jobs, asked first (Enter = CheckIK):
 
 The amber, red and pink stay until the next CheckIK (which puts back what it
 painted over), RSUpdatePreview or RSClearColorPreview.
+
+CheckIK then asks whether to measure each base's **tolerance** too (Enter = Skip;
+it re-solves each sound bar's chain at about 40 to 80 moved bases, seconds per
+bar): how far Cindy's base may miss its saved spot -- moved forward or sideways,
+or turned -- before the saved approach / assembled / retreat keyframes, the bar
+held, come within ``config.BASE_NUDGE_CLEARANCE_M`` of something or leave their
+IK branch (``core.ik_check.base_tolerance_of``). Keyframes only: the straight
+motions between them are not checked. Printed in sigmas of the drive's error
+(``config.BASE_TOLERANCE_SIGMA``) and in mm and degrees, with what fails just
+outside it; bars under ``config.BASE_TOLERANCE_WARN_SIGMA`` are named at the
+end. Nothing is painted or cleaned for it.
 """
 
 from __future__ import annotations
@@ -89,8 +100,9 @@ def _reload():
     importlib.reload(config)
     clear_cmd = importlib.reload(_clear_module)
     # ? ik_check imports the planning module inside check_all (it loads PyBullet): reload it only once loaded.
-    if "core.process_planning" in sys.modules:
-        importlib.reload(sys.modules["core.process_planning"])
+    for name in ("core.process_planning", "core.base_tolerance", "core.base_nudge"):
+        if name in sys.modules:
+            importlib.reload(sys.modules[name])
     ik_check = importlib.reload(_ik_check_module)
     registry = importlib.reload(_registry_module)
     process_source = importlib.reload(_process_source_module)
@@ -112,6 +124,29 @@ def _ask_mode():
 # ---------------------------------------------------------------------------
 # CheckIK
 # ---------------------------------------------------------------------------
+
+
+def _ask_tolerance() -> bool:
+    """Whether CheckIK also measures each base's tolerance to the drive's error (slow)."""
+    return ask_option("Also measure each base's tolerance to the drive's error (seconds per bar)?",
+                      ("Skip", "Measure"), default="Skip") == "Measure"
+
+
+def _print_tolerances(reports) -> None:
+    measured = [report for report in reports if report.tolerance_line]
+    if not measured:
+        return
+    print(f"{CMD}: base tolerance to the drive's error, keyframes only (one sigma = "
+          f"{config.BASE_TOLERANCE_SIGMA[0]:.0f} mm / "
+          f"{config.BASE_TOLERANCE_SIGMA[2]:.1f} deg):")
+    for report in measured:
+        print(f"  {report.bar_id} (step {report.seq}): {report.tolerance_line}")
+    warn = float(config.BASE_TOLERANCE_WARN_SIGMA)
+    low = [report for report in measured if report.tolerance is not None and report.tolerance < warn]
+    if low:
+        print(f"{CMD}: {len(low)} base(s) hold less than {warn:.1f} sigma: "
+              f"{', '.join(f'{r.bar_id} ({r.tolerance:.1f})' for r in low)}. A drive that misses by that much breaks "
+              "their chain: move the base towards the middle of its room (RSIKKeyframe), or change the design.")
 
 
 def _print_report(reports, stale, unsolved, tight, elapsed_s) -> None:
@@ -201,7 +236,7 @@ def _offer_clean(stale, bar_map) -> None:
     clear_cmd.clear_ik(all_bars=False, bar_ids=bar_ids)
 
 
-def _check_ik() -> None:
+def _check_ik(tolerance: bool = False) -> None:
     repair_on_entry(float(config.BAR_RADIUS), CMD)
     # Same entry pass as the IK and export commands: a bar without a ground gets one, so the process can be read.
     walkable.ensure_ground_and_base(CMD)
@@ -224,7 +259,10 @@ def _check_ik() -> None:
         print(f"{CMD}: note: {line}")
 
     bar_map = registry.get_bar_seq_map()
-    reports = ik_check.check_all(result.process, sc.sticky, registry.get_real_bar_seq_map(bar_map), progress=print)
+    real_bars = registry.get_real_bar_seq_map(bar_map)
+    reports = ik_check.check_all(result.process, sc.sticky, real_bars, progress=print)
+    if tolerance:
+        ik_check.check_tolerances(result.process, sc.sticky, reports, real_bars, progress=print)
     stale = [report for report in reports if report.stale]
     unsolved = [report for report in reports if report.unsolved]
     tight = [report for report in reports if report.tight]
@@ -243,6 +281,7 @@ def _check_ik() -> None:
             rs.SelectObjects(list(color_by_oid))
 
     _print_report(reports, stale, unsolved, tight, time.perf_counter() - started)
+    _print_tolerances(reports)
     if stale:
         _offer_clean(stale, bar_map)
 
@@ -253,7 +292,7 @@ def main() -> None:
     if mode is None:
         return
     if mode == "check":
-        _check_ik()
+        _check_ik(tolerance=_ask_tolerance())
         return
     clear_cmd.clear_ik(all_bars=(mode == "all"))
 

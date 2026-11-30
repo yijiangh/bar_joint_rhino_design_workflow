@@ -16,8 +16,13 @@ Flow
 2. Select the bars to process (curve or tube; pre-selection honored). If any picked
    bar ALREADY has solved IK, a warning asks whether to recalculate (overwrite) it:
    Yes re-solves those bars too, No keeps their existing IK and skips them.
+   When bars to solve already have a base saved on them, ``StartFrom`` asks where
+   their solve starts: CurrentBase (the default) solves at that base, and the base
+   search looks around it if it fails; nothing is placed and the tool sides stay.
+   NewBase places a new base at the standoff (steps 3-5). Bars without a saved
+   base always get a new one.
 3. Type the base standoff distance (mm), default ``config.IK_BASE_STANDOFF_MM``
-   (625 mm, the outer base-guide line).
+   (625 mm, the outer base-guide line). Not asked when every bar keeps its base.
 4. For each bar being processed that IS IK-ready (exactly two tool-bearing L/R
    joints + an assigned WalkableGround), place a mobile base: stand ``standoff`` mm
    behind the GRABBED-JOINT CENTER (midpoint of the two held joints), on the ground,
@@ -40,7 +45,9 @@ Flow
    Optimised (the default) = the bases ``core.base_search`` proposes. Solved bars turn ``COLOR_HAS_IK`` (same as already-solved),
    failed bars turn ``COLOR_FAILED``; a popup tallies the outcome. Esc stops the
    batch before the next bar: solved bars stay solved, the rest are listed as not
-   tried and the support pass (step 7) is skipped.
+   tried and the support pass (step 7) is skipped. A bar that gets no new IK
+   (failed, or not tried) gets the base it had before the run back, so the IK it
+   had stays valid instead of standing at a base it was not solved for.
 7. Support pass: every bar in the hold plan whose grasp + base picks are already
    stored gets its support keyframe re-solved NON-interactively at the stored
    base; bars without picks are listed for the single-bar interactive flow
@@ -349,8 +356,57 @@ def _place_base(rwg, curve, bar_id, grounds, standoff_mm, flip=None,
     return (bar_id, curve, base_frame, left[1], right[1], diag), None
 
 
+def _current_base_ctx(curve, bar_id, base_frame):
+    """The ctx of a bar solved from the base already saved on it (``StartFrom=CurrentBase``).
+
+    Nothing is placed or written, and the tool sides are left as they are: the diag has no heading, so
+    :func:`_apply_tool_sides` skips the bar, and ``"kept"`` keeps it out of the side review and the flips.
+    Returns ``(ctx, None)`` or ``(None, reason)``, as :func:`_place_base` does.
+    """
+    result, err = ikf._resolve_arm_tools_on_bar(curve)
+    if err is not None:
+        return None, err
+    _bar_id, left, right = result
+    return (bar_id, curve, np.asarray(base_frame, dtype=float), left[1], right[1], {"kept": True}), None
+
+
+def _put_back_base(bar_id, curve, previous):
+    """Write a bar's base from before this run back on it, when the run gave it no new IK.
+
+    The run wrote a new base on the bar when it placed it; the bar's saved IK (if any) belongs to the
+    old one. Nothing is done when the bar had no base, or when the base saved now is the old one.
+    """
+    if previous is None:
+        return
+    current = ikf._read_saved_assembly_base_frame(curve)
+    if current is not None and np.allclose(current, previous, atol=1e-6):
+        return
+    ikf._write_assembly_base_frame(curve, previous)
+    print(f"RSIKKeyframeAll: {bar_id}: no new IK, so its earlier base is put back (its saved IK, if any, "
+          "belongs to that base).")
+
+
+def _ask_start_base(n_saved, n_total):
+    """Ask where the re-solve starts. True = CurrentBase, False = NewBase, None = cancelled.
+
+    Args:
+        n_saved (int): how many of the bars to solve have a base saved on them.
+        n_total (int): how many bars are to be solved.
+    """
+    choice = rs.GetString(
+        f"{n_saved} of {n_total} bar(s) have a base saved. Start from the current base (the search "
+        "looks around it if it fails), or place a new base at the standoff?",
+        "CurrentBase",
+        ["CurrentBase", "NewBase"],
+    )
+    if choice is None:
+        return None
+    return {"CurrentBase": True, "NewBase": False}.get(choice)
+
+
 @session_log.timed()
-def _solve_one(process, ctx, include_self, include_env, base_search="single", soups=None, moved=None, tight=None):
+def _solve_one(process, ctx, collisions, base_search="single", soups=None, moved=None, tight=None,
+               post_optimize=False):
     """Solve one bar's chain on Cindy's mirror, from the process's scenes, at its placed base. True on success.
 
     Args:
@@ -362,6 +418,8 @@ def _solve_one(process, ctx, include_self, include_env, base_search="single", so
             solved, so the summary can say the saved base is not the one that was reviewed.
         tight (list | None): gets the bar id when it failed although its chain solved at some base, because wrist 1
             came too close to its own tool there (``ikf._own_tool_check``): such a chain is not saved.
+        post_optimize (bool): the PostOptimize toggle (``ikf._post_optimize``): also move the base as
+            ResolveCollision does. The branch with the most clearance is taken either way.
     """
     bar_id, curve, base_frame = ctx[0], ctx[1], ctx[2]
     too_close_at = []
@@ -373,10 +431,11 @@ def _solve_one(process, ctx, include_self, include_env, base_search="single", so
             solved, used_base = ikf._solve_chain_with_sampling(
                 planner, movements, base_frame,
                 brep_id=None, heading_mm=None,
-                include_self=include_self, include_env=include_env,
+                collisions=collisions,
                 viz=None, urdf=process.robots[robot_id].urdf,
                 base_search=base_search, soups=soups, command=f"RSIKKeyframeAll: {bar_id}",
                 scene=scene, robot_id=robot_id, tight_out=too_close_at,
+                process=process, bar=f"bars/{bar_id}", post_optimize=post_optimize,
             )
         if solved is not None and moved is not None:
             placed_at = np.asarray(base_frame, dtype=float)
@@ -398,7 +457,7 @@ def _solve_one(process, ctx, include_self, include_env, base_search="single", so
 
 
 @session_log.timed()
-def _support_resolve_pass(include_self, include_env):
+def _support_resolve_pass(collisions):
     """Re-solve every hold whose grasp and base picks are stored, then check every release.
 
     Runs after the assembly loop. For every bar in the hold plan (in hold-start
@@ -426,7 +485,7 @@ def _support_resolve_pass(include_self, include_env):
         return [], [], []
     process = ikf._core_process("RSIKKeyframeAll")
     resolved, need_pick, failed = [], [], []
-    check_collision = bool(include_self or include_env)
+    check_collision = bool(collisions)
     for bar_id in sorted(hold_plan, key=lambda b: hold_plan[b]["hold_start_seq"]):
         oid = bar_map[bar_id][0]
         grasp_raw = rs.GetUserText(oid, config.KEY_SUPPORT_GRASP_FRAME)
@@ -756,8 +815,8 @@ def _summary(bars, placed, solved_ids, failed_ids, already_ids, skipped, solved_
             lines.append("  (the command history names the poses; RSIKKeyframe > InspectCandidates > "
                          "ResolveCollision moves the base until wrist 1 keeps the gap, or roll the tool on the bar.)")
         if failed_ids:
-            lines.append("  (re-run failed bars with the single-bar RSIKKeyframe "
-                         "to place a new base.)")
+            lines.append("  (failed bars keep the base they had before this run, and so their IK if they had any; "
+                         "re-run them with the single-bar RSIKKeyframe to place a new base.)")
     else:
         lines.append(f"Bases placed & saved (not solved): {len(placed)}"
                      + (f"  {', '.join(c[0] for c in placed)}" if placed else ""))
@@ -835,7 +894,7 @@ def main():
             f"{len(already_selected)} selected bar(s) already have a SOLVED IK "
             f"keyframe:\n  {', '.join(already_selected)}\n\n"
             "Recalculate (OVERWRITE) their IK too?\n"
-            "  Yes = re-place a base and re-solve them (overwrites existing IK)\n"
+            "  Yes = re-solve them (overwrites existing IK; next you choose the current base or a new one)\n"
             "  No  = keep their existing IK and skip them",
             4 | 48,  # Yes/No buttons + warning icon
             "RSIKKeyframeAll - overwrite solved IK?",
@@ -844,18 +903,6 @@ def main():
             print("RSIKKeyframeAll: cancelled at the overwrite-IK warning.")
             return
         recalc_solved = (resp == 6)  # 6 = Yes
-
-    # REQ2: standoff distance is user-typeable. The default is the OUTER base-guide
-    # offset (625 mm), so the auto-placed base lands on the outer guide line and
-    # 375 / 500 read as the closer alternatives drawn in front of it.
-    standoff = rs.GetReal(
-        "Robot base standoff from bar (mm)",
-        float(ikf.config.IK_BASE_STANDOFF_MM),
-        0.0,
-    )
-    if standoff is None:
-        print("RSIKKeyframeAll: cancelled at the standoff prompt.")
-        return
 
     # Partition: solved bars we are NOT recalculating stay COLOR_HAS_IK and are
     # skipped; everything else (unsolved, or solved-and-opted-in) is processed.
@@ -868,6 +915,37 @@ def main():
         else:
             to_process.append((bar_id, curve))
     already_ids.sort()
+
+    # The base each bar has before this run. A bar that gets no new IK (it fails, or Esc stops the
+    # batch before it) gets this base back, so its saved IK is not left standing at a base it was not
+    # solved for (that is stale IK, plan check B15).
+    previous = {bar_id: ikf._read_saved_assembly_base_frame(curve) for bar_id, curve in to_process}
+    n_saved = sum(1 for frame in previous.values() if frame is not None)
+    keep_current = False
+    if n_saved:
+        keep_current = _ask_start_base(n_saved, len(to_process))
+        if keep_current is None:
+            print("RSIKKeyframeAll: cancelled at the StartFrom prompt.")
+            return
+
+    def kept(bar_id):
+        """Is this bar solved from the base already saved on it?"""
+        return keep_current and previous.get(bar_id) is not None
+
+    # REQ2: standoff distance is user-typeable. The default is the OUTER base-guide
+    # offset (625 mm), so the auto-placed base lands on the outer guide line and
+    # 375 / 500 read as the closer alternatives drawn in front of it.
+    # Asked only when some bar gets a new base.
+    standoff = float(ikf.config.IK_BASE_STANDOFF_MM)
+    if not all(kept(bar_id) for bar_id, _curve in to_process):
+        standoff = rs.GetReal(
+            "Robot base standoff from bar (mm)",
+            float(ikf.config.IK_BASE_STANDOFF_MM),
+            0.0,
+        )
+        if standoff is None:
+            print("RSIKKeyframeAll: cancelled at the standoff prompt.")
+            return
 
     # Place a base on every processable bar (fast); collect prerequisite failures.
     # One shared soup cache: tessellating a WalkableGround brep is the expensive
@@ -886,8 +964,11 @@ def main():
     try:
         _clear_base_preview()
         for bar_id, curve in to_process:
-            ctx, reason = _place_base(rwg, curve, bar_id, grounds, standoff,
-                                      soup_cache=soup_cache)
+            if kept(bar_id):
+                ctx, reason = _current_base_ctx(curve, bar_id, previous[bar_id])
+            else:
+                ctx, reason = _place_base(rwg, curve, bar_id, grounds, standoff,
+                                          soup_cache=soup_cache)
             if ctx is None:
                 skipped.append((bar_id, reason))
                 continue
@@ -910,25 +991,33 @@ def main():
             print(f"RSIKKeyframeAll: {n_sides} tool(s) re-placed to match the "
                   "robot's approach side.")
 
-        print(f"RSIKKeyframeAll: placed base on {len(placed)} bar(s) "
-              f"(standoff {standoff:.0f} mm).")
+        # Bars solved from their current base were not placed: no side to review, nothing to flip.
+        new_ids = [c[0] for c in placed if not c[5].get("kept")]
+        n_kept = len(placed) - len(new_ids)
+        if new_ids:
+            print(f"RSIKKeyframeAll: placed base on {len(new_ids)} bar(s) "
+                  f"(standoff {standoff:.0f} mm).")
+        if n_kept:
+            print(f"RSIKKeyframeAll: {n_kept} bar(s) start from the base saved on them (StartFrom=CurrentBase).")
 
         # The bars whose side nothing decided: look at each one in turn.
         _review_undecided(rwg, placed, flipped, standoff, grounds, soup_cache)
 
         # Off-ramp: solve now, flip a base onto the other side of its bar, or keep
         # the placed bases and stop. Loops until the user continues or leaves.
-        while True:
+        # Skipped when no base was placed.
+        decision = "continue"
+        while new_ids:
             undecided = _undecided_ids(placed)
             note = f" [{len(undecided)} still undecided: {', '.join(undecided)}]" if undecided else ""
             decision = _ask_base_decision(note)
             if decision == "flip_all":
-                _flip_bars(rwg, placed, flipped, {c[0] for c in placed},
+                _flip_bars(rwg, placed, flipped, set(new_ids),
                            standoff, grounds, soup_cache)
             elif decision == "flip_one":
                 # pick_bar_among logs its prompt through session_log.ask.
                 bar_id = pick_bar_among(
-                    [c[0] for c in placed],
+                    new_ids,
                     "Pick the bar whose base should flip to its other side (centre line or tube)",
                 )
                 if not bar_id:
@@ -965,7 +1054,7 @@ def main():
                 0, "RSIKKeyframeAll",
             )
             return
-        include_self, include_env, _mesh_mode, base_search = opts
+        collisions, _mesh_mode, base_search, post_optimize = opts
 
         # Solve each processable bar at its placed base (and, per BaseSearch, at other
         # bases after it). Esc stops the batch before the next bar: what is
@@ -979,12 +1068,15 @@ def main():
             if _escape_pressed():
                 not_tried = [c[0] for c in placed[i - 1:]]
                 print(f"RSIKKeyframeAll: stopped by Esc; {len(not_tried)} bar(s) not tried: {', '.join(not_tried)}.")
+                for c in placed[i - 1:]:
+                    _put_back_base(c[0], c[1], previous.get(c[0]))
                 break
             print(f"RSIKKeyframeAll: solving {bar_id} ({i}/{total}) ...")
             bar_soups = (rwg._bar_ground_soups(curve, grounds, soup_cache=soup_cache)
                          if base_search == "optimise" else None)
-            ok = _solve_one(process, ctx, include_self, include_env,
-                            base_search=base_search, soups=bar_soups, moved=moved, tight=tight)
+            ok = _solve_one(process, ctx, collisions,
+                            base_search=base_search, soups=bar_soups, moved=moved, tight=tight,
+                            post_optimize=post_optimize)
             if ok:
                 solved_ids.append(bar_id)
                 paint_bar(curve, COLOR_HAS_IK)
@@ -993,12 +1085,13 @@ def main():
                 failed_ids.append(bar_id)
                 paint_bar(curve, COLOR_FAILED)
                 print(f"RSIKKeyframeAll: {bar_id} ({i}/{total}) -> FAILED.")
+                _put_back_base(bar_id, curve, previous.get(bar_id))
 
         # Support pass: re-solve every hold whose grasp/base picks are stored;
         # list the rest for the single-bar interactive flow. Not after an Esc: it
         # is the other long step, and the user asked to stop.
         support_resolved, support_need_pick, support_failed = (
-            ([], [], []) if not_tried else _support_resolve_pass(include_self, include_env))
+            ([], [], []) if not_tried else _support_resolve_pass(collisions))
 
         # Calculation finished: clear the preview layers BEFORE the modal summary
         # so the per-bar solved/failed colors are the only thing left on screen.
@@ -1026,7 +1119,7 @@ def main():
             msg += "\n\n" + "\n".join(support_lines)
         if not_tried:
             msg += (f"\n\nSTOPPED by Esc. Not tried: {len(not_tried)}  {', '.join(not_tried)}\n"
-                    "  (their bases are saved; the support holds were not re-solved either. "
+                    "  (they keep the base they had before this run; the support holds were not re-solved either. "
                     "Run the command again for them.)")
         if moved:
             msg += ("\n\nSolved at another base, NOT the placed one (the new base is saved on the bar):\n"

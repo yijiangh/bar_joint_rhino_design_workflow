@@ -464,41 +464,75 @@ three TCP points per side. Then run AssemblyTool mode twice, once per side.
   debug views `DEBUG_BASE_SEARCH_TRACE` (what the search did) and `DEBUG_BASE_REGION` (dense reach map) are in config.
 - Green = the bars in the planning scene (what the solve collides with), bars placed by hand included.
 - Saves the split `KEY_ASSEMBLY_*` keys on the shared Ln bar.
-- **Wrist 1 against its own tool: an error, as a collision.** Once the chain solves at a base, each solved pose
-  (approach, assembled, retreat) is measured: each arm's wrist 1 must stay `config.OWN_TOOL_MIN_GAP_M` (1.0 mm as
-  PyBullet measures it, about 3 mm true) from the tool on that arm (`process_planning.own_tool_gaps`). The pose is free
-  of contact, but the lab monitor solves it again at the robot's live base and found contact there (B35, 19 Nov 2026:
-  0.36 mm at the design base, 0.09 mm live). So a pose under it fails the chain at that base:
-  - it is printed: `RSIKKeyframe: [x] assembled: right wrist 1 is 0.36 mm from its tool (needs 1.0 mm).`, then
-    `[x] chain solved on attempt 1 (seed), but wrist 1 is too close to its tool: not accepted.`;
-  - the base search goes on to its next base (BaseSearch Random / Optimised), as after a collision; when no base
-    passes, the failure box says at which bases only wrist 1 failed, and InspectCandidates opens on the first pose
-    too close (below), where ResolveCollision moves the base until wrist 1 keeps the gap;
-  - on the accept preview (after ResolveCollision, whose last solve may pick a slightly different arm pose), a pose
-    too close carries its gap in the label (`[now: assembled (right wrist 1 0.36 mm); ...]`), shows that wrist 1 and
-    its tool red (`config.COLLISION_COLOR`) while it is on screen, and **Accept is not offered** (`NOT ACCEPTED (...)`).
-
-  With both collision options off (IncludeSelf and IncludeEnv No) nothing is refused, as for collisions: the gap is
-  only shown. RSIKKeyframeAll does not save such a bar (listed under Failed); CheckIK paints saved ones red and offers
-  them for cleaning; RSExportProcess stops before writing and names them.
-- **When the chain fails: InspectCandidates.** (ssik only.) After the base search gives up, the prompt offers
-  `InspectCandidates / RetrySameBase / RetryNewBase / GiveUp`. InspectCandidates finds the first movement that fails
-  at your base and steps through its 64 IK branch pairs (8 ssik solutions per arm), in collision meshes, the
-  colliding parts red: Enter / `Next`, `Prev`, `Done` (or Esc).
-  - With collisions checked, the candidates are first **ranked along the chain** (`core.base_nudge.chain_table`, a few
-    seconds, kept for this base): each candidate gets the chain the solver would form through it (an approach pair,
-    then the nearest branch at each next pose), least overlap first. The line under a candidate reads
-    `candidate 1/64 -- approach 3.1 mm deep: left_ur_arm_forearm_link <-> bars/B12; assembled clear; retreat clear`,
-    and `TogglePose` steps through that chain's approach, assembled and retreat, each with its overlaps red. A
-    candidate no approach branch leads to comes last.
+- **Collisions** (On / Off, at the collision-options prompt, also in RSIKKeyframeAll): one switch for every pair the
+  core lists -- the robot against itself, its tools, the carried bar, the bars, obstacles and other robots. (It
+  replaces IncludeSelf / IncludeEnv, which only ever acted as one switch.) Off, nothing below is refused: the solve
+  only has to reach the targets (tamp's solver, no checks).
+- **One clearance rule.** Every pair the base can change keeps `config.BASE_NUDGE_CLEARANCE_M` (1.0 mm as PyBullet
+  measures it, about 3 mm true): the solve, ResolveCollision, post-optimise and CheckIK's tolerance all ask the same.
+  Wrist 1 against the tool on its own arm is one of those pairs, and is also checked on its own
+  (`config.OWN_TOOL_MIN_GAP_M`, `process_planning.own_tool_gaps`): the pose is free of contact, but the lab monitor
+  solves it again at the robot's live base and found contact there (B35, 19 Nov 2026: 0.36 mm at the design base,
+  0.09 mm live).
+- **Home at every base** (collisions on). Before any IK, the robot is checked at the base with its arms at home, where
+  its way home ends (`process_planning.home_check`): the process's R_home target joints (the fixed home,
+  `config.HUSKY_DUAL_ARM_HOME_CONF_12`, the same 12 values the execution monitor uses) in the R_home scene, with the
+  core's check -- the pose and the world the monitor plans the way home in, other robots included. A base where that
+  overlaps is skipped: `base frame (seed) skipped: with the arms at home the robot would hit something there.`
+  ResolveCollision, post-optimise and CheckIK's tolerance use the same check for every base they try. (The Optimised
+  base search still ranks its proposals with its own home clearance, `docs/base_search.md`.)
+- **The solve at each base looks at every IK branch** (`_solve_chain_ranked`; collisions on, ssik backend; also in
+  RSIKKeyframeAll). tamp's own solve committed to the first collision-free approach pair nearest home and let
+  assembled and retreat each follow it with one branch, so one bad guess declined the base, and every pair it tried
+  cost a full compas_fab collision check (about 0.2 s; 6-16 s per base). Now, at each base:
+  1. ssik's branches of approach, assembled and retreat (up to 8 per arm each), one chain per approach pair, each
+     later pose on the branch nearest the one before (the straight insert and retreat cannot change branch);
+  2. every pose of every chain measured with the core's distance check (signed, wrist 1 against its tool included):
+     no compas_fab collision check (`base_nudge.branch_pairs` + `chain_table`);
+  3. the chain with the largest smallest distance first, followed by Newton's method from ssik's joints onto the
+     targets (`base_nudge.ChainProbe`, so the saved joints are exact in PyBullet): it must stay on its branch and keep
+     every pair 1 mm apart, else the next chain, up to 6;
+  4. when no chain keeps 1 mm but one holds between 0 and 1 mm, the clearest of those gets ResolveCollision's
+     clearance pass from this base (below): the base moves, within 150 mm / 10°, on the ground, home clear, until it
+     keeps 1 mm. The solve then returns that moved base;
+  5. kept only when wrist 1 keeps its gap (`_own_tool_check`) and **compas_fab's full collision check** passes on the
+     three poses (`base_nudge.full_check`, tamp's own check, about 0.6 s): the one check of the saved joints with the
+     planner's own collision check, so a pose the core and compas_fab would judge differently is never kept.
+  Printed as `chain 1 of 64: 21.4 mm apart along approach, assembled and retreat.`, or after a move `chain 2: 1.6 mm
+  apart along the chain after moving the base 23 mm and turning it 0.4 deg.` A base is declined only when nothing
+  passes; an error in the solve fails that base and the search goes on. tamp's solver stays for the gradient backend
+  and for collisions off. The arm pose may differ from tamp's: it is the clearest chain, not the one nearest home.
+- **When a chain fails a check at every base:** a chain that holds with wrist 1 too close is printed
+  (`RSIKKeyframe: [x] assembled: right wrist 1 is 0.36 mm from its tool (needs 1.0 mm).`), and the failure box names
+  those bases. On the accept preview a pose too close carries its gap in the label (`[now: assembled (right wrist 1
+  0.36 mm); ...]`), shows that wrist 1 and its tool red (`config.COLLISION_COLOR`), and **Accept is not offered**
+  (`NOT ACCEPTED (...)`). With Collisions off the gap is only shown. RSIKKeyframeAll does not save such a bar (listed
+  under Failed); CheckIK paints saved ones red and offers them for cleaning; RSExportProcess stops before writing and
+  names them.
+- **A bar with keyframes keeps its base when nothing new is saved.** The base you pick is saved on the bar at once
+  (so a crash mid-solve keeps it), but if the command then ends without Accept (GiveUp, Esc, a failed solve), the
+  base the bar had before is written back: its saved keyframes belong to that base, and would otherwise be stale
+  (plan check B15). SaveBaseAndExit keeps the picked base, as it says.
+- **When the chain fails: InspectCandidates.** (ssik and Collisions on.) After the base search gives up, the prompt
+  offers `InspectCandidates / RetrySameBase / RetryNewBase / GiveUp`. InspectCandidates shows the ranked solve's own
+  table (`base_nudge.chain_table`): every chain of IK branches (one per approach pair, up to 64), clearest first, so
+  what you see is what the solve declined. It does so **at every base the solve tried**: your base and each base the
+  search proposed. It opens at the base whose clearest chain keeps the most; `NextBase` / `PrevBase` go through the
+  others, the prompt names the base (`base 1/4: optimised 1`) and the command line says how far it is from yours.
+  The solve's own tables are reused; a base it skipped (out of reach, or the arms at home hitting something, often
+  your base) is measured when you open it (a few seconds). Each chain opens on its tightest pose in collision
+  meshes, its overlaps red; the line under it reads `chain 1/64 -- approach 3.1 mm deep: left_ur_arm_forearm_link
+  <-> bars/B12; assembled clear; retreat clear`. Enter / `Next`, `Prev`, `TogglePose` (approach, assembled,
+  retreat), `ResolveCollision` (from the base on screen), `NextBase`, `PrevBase`, `Done` (or Esc).
+  - At a base where Cindy's body itself overlaps something (a wheel in a bar), every chain has that same worst pair
+    and the list cannot rank them: go to another base.
   - If a tool at its target already overlaps something (no IK branch or base can change that), one message box says
-    so when the list opens, and ResolveCollision is not offered: move the tool or the bar.
-- **ResolveCollision** (in that list) moves the base a little for the candidate on screen until its whole chain is
-  clear (`core.base_nudge`): x, y and a turn about the ground normal, up to `config.BASE_NUDGE_MAX_MM` (150 mm) and
-  `BASE_NUDGE_MAX_DEG` (10°) from your base, until every pair the base can change is at least
-  `config.BASE_NUDGE_CLEARANCE_M` apart (1.0 mm as PyBullet measures it, about 3 mm true; wrist 1 against its tool is
-  one of those pairs, so the wrist 1 check above passes too). The robot body counts as well, and the robot must stay on the walkable ground with its arms at home
-  clear of the scene. Each step (about 0.5–1 s) prints
+    so when the list opens, and ResolveCollision is not offered: move the tool or the bar. If there is no chain at all
+    (an arm cannot reach a target), a message box says so.
+- **ResolveCollision** (in that list) moves the base a little for the chain on screen until it is clear
+  (`core.base_nudge`): x, y and a turn about the ground normal, up to `config.BASE_NUDGE_MAX_MM` (150 mm) and
+  `BASE_NUDGE_MAX_DEG` (10°) from your base, until every pair the base can change keeps 1 mm. The robot must stay on
+  the walkable ground with its arms at home clear (the home check above). Each step (about 0.5–1 s) prints
   `step 3/25: 0.4 mm deep (left_ur_arm_forearm_link <-> bars/B12, approach (M1)); base 12 mm, 0.6 deg from yours` and
   redraws the pose that holds the smallest distance. Esc stops it after the step in progress.
   - Room for the body: once clear, it moves on to give Cindy's body (base link, bulkhead, wheels, the arm mounts)
@@ -508,19 +542,33 @@ three TCP points per side. Then run AssemblyTool mode twice, once per side.
     body's nearest gap is 31 mm (base_link <-> bars/B9, assembled (M2)), short of 50: left_ur_arm_forearm_link <->
     bars/B12 (approach (M1)) is down to 1.4 mm apart, near the 1.0 mm every pair keeps.` Each step prints
     `room step 2/25: body 38 mm (wants 50; base_link <-> bars/B9, assembled (M2)); base 42 mm, 1.2 deg from yours`.
-    Esc keeps the base reached so far and goes on to the chain check. It does not run when the branch is already
-    clear at your base (your base stays); 0 turns it off.
-  - Cleared: tamp's normal chain solver runs at the new base, trying the resolved branch first
-    (`base_nudge.final_chain`). If it solves, the usual preview opens, with the prompt `IK preview at the resolved
-    base: moved 42 mm (40 left, 12 forward), turned 0.9 deg left from yours; body 50+ mm from everything. Accept saves
-    this base and the keyframes`, a light green marker at the new base, and `BackToCandidates` in place of
-    RetrySameBase (Esc does the same). If the chain was already clear at your base (the solver commits to one approach branch and never goes
-    back), it solves there on that branch without moving.
+    Esc keeps the base reached so far. It does not run when the chain is already clear at your base (your base
+    stays); 0 turns it off.
+  - Cleared: the poses are the ones the search followed at the new base (Newton's method from the chain's joints,
+    no second solve), kept after the wrist 1 check and compas_fab's full check. The usual preview opens, with the
+    prompt `IK preview at the resolved base: moved 42 mm (40 left, 12 forward), turned 0.9 deg left from yours; body
+    50+ mm from everything. Accept saves this base and the keyframes`, a light green marker at the new base, and
+    `BackToCandidates` in place of RetrySameBase (Esc does the same).
   - Not cleared: one message box says why (no further gain, the bound, off the ground, the arms at home would hit
-    the scene, the branch would flip or reach a singular pose, the step limit `BASE_NUDGE_MAX_STEPS`, or the chain
-    still failing at a pose), with what is left, and you are back on the same candidate at your base.
+    something, the branch would flip or reach a singular pose, the step limit `BASE_NUDGE_MAX_STEPS`, or a final
+    check failing), with what is left, and you are back on the same chain at your base.
   - Nothing is written before Accept. After GiveUp your own base is still the one saved on the bar.
   - The math (raising the smallest distance by linear programs, following an IK branch): `docs/note.md` §37.
+- **PostOptimize** (collision-options toggle, Off by default, `config.IK_POST_OPTIMIZE`; remembered for the session,
+  the same answer in RSIKKeyframeAll): ResolveCollision's two passes run on the chain that solved, from the base
+  where it solved. The chain keeps 1 mm already (the solve's rule), so in effect it is the room pass: the body to
+  50 mm of room, within 150 mm / 10°. The preview (or, in the batch, the saved keyframes) is then at the moved base,
+  printed as `post-optimise: base moved 42 mm (40 left, 12 forward), turned 0.9 deg left from where the chain
+  solved.` Esc stops a pass and keeps the base reached so far. The poses are the passes' own (Newton's method at the
+  final base, the core's distances, the wrist 1 check and compas_fab's full check): no second chain solve. Where
+  nothing moved, the solved chain stays as it is.
+- **Optimize** (on the preview after a successful solve, next to Accept; collisions on, ssik): the same post-optimise
+  as PostOptimize, on demand, from the chain on screen; it first ranks every chain at that base and switches to a
+  clearer branch when one keeps `config.IK_BRANCH_MIN_GAIN_M` (0.5 mm) more. The preview opens again on the result,
+  with the prompt `IK preview, optimized: moved 42 mm (40 left, 12 forward), turned 0.9 deg left from where the chain
+  solved. Accept saves this base and the keyframes`; Accept, Retry and GiveUp work as before, and Optimize can be
+  pressed again (its limits count from the base on screen). When nothing better passes the checks the line `Optimize
+  found nothing better` is printed and the chain on screen stays.
 - **A rejected pick points at the joints, not the bar.** The bar must carry exactly two tool-bearing joints (male or ground) and be in the bar registry. If it does not, the offending **joint blocks** are painted `COLOR_FAILED` pink and named on the command line — you already know which bar you just clicked; what you cannot see is which of its joint blocks the count is complaining about. A bar with no tool-bearing joint at all is marked itself, there being nothing else to point at. The count is of *blocks*, so a duplicated block instance makes a visibly-two-joint bar report three; that case is called out by name, since it is otherwise baffling. The mark clears on the next pick and on exit, and restores whatever colour the block carried before — it never eats a sequence colour or a broken-link mark.
 - **Base guide lines.** Right after the bar pick, five lines are drawn on the bar's walkable ground and stay up through the whole base pick: the line joining the two grabbed-joint centres **projected onto the ground** (teal), three copies offset *against* the assembly direction by 375 / 500 / 625 mm (`config.BASE_GUIDE_OFFSETS_MM`, light teal, each labelled with a text dot), and the **extension line** through their midpoints (yellow) — the line an auto-placed base sits on. So you can read a standoff straight off the canvas before committing. See `docs/coordinate_conventions.md` §7. The guides are real document objects on purpose — object snaps only see document objects, and the point of the guides is to snap the base pick onto them; they are baked in one pass through RhinoCommon with the redraw suspended (`rhino_helpers.preview_attributes`), so they appear at once instead of after a redraw per object. A post whose two joint centres project to one ground point gets a point instead of a zero-length line.
 - **Arm reach ghost.** The translucent robot that tracks the cursor now carries two translucent spheres of `config.ARM_REACH_RADIUS_MM` (850 mm, the UR5e's nominal reach) centred on each arm's mount link, so you can see what the arms can actually touch from a candidate base. Approximate — the real reachability test is still the IK solve. Display-conduit only; nothing is baked.
@@ -532,12 +580,14 @@ three TCP points per side. Then run AssemblyTool mode twice, once per side.
 ### RSIKKeyframeAll (`rs_ik_keyframe_all.py`) — right-click on the RSIKKeyframe button
 
 - Multi-select bars, or take `AllBars` / `UnsolvedBars` from the prompt; places a mobile base on each and optionally solves them all in one batch. A bar with stale IK (plan check B15) is yellow on entry and is solved again without the overwrite question.
+- **StartFrom: CurrentBase / NewBase.** When bars to solve already have a base saved on them (re-solving solved bars after the overwrite question, or stale or failed bars), the command line asks where their solve starts. **CurrentBase** (the default) solves at the saved base, and BaseSearch looks around it if it fails. Nothing is placed, the L/R tool sides stay as they are, and those bars skip the walk-through and the flips. **NewBase** places a new base at the standoff, as below. Bars without a saved base always get a new one. The standoff is not asked when every bar keeps its base.
+- **A bar that gets no new IK keeps its old base.** When a bar fails, or Esc stops the batch before it, the base it had before the run is written back. Its saved IK, if it had any, therefore stays valid. Previously the newly placed base stayed on the bar and the old keyframes went stale (plan check B15).
 - **Standoff** is typed at the prompt, defaulting to `config.IK_BASE_STANDOFF_MM` = **625 mm** — the *outer* base-guide offset, the one every automatic base placement uses, so the auto-placed base lands exactly on the outer guide line and 375 / 500 read as the closer alternatives drawn in front of it.
 - **No preview geometry.** The batch bakes no guide lines, base markers or reach circles: with thirty bars they are clutter, and baking them was what made the command slow (about a second per bar, most of it viewport redraws). RSIKKeyframe is where one bar's guides are looked at.
 - **Which side of the bar.** The side comes from the bar's anchor insertion axes. When those say nothing (both anchors insert vertically, or they cancel) the document is asked, in this order: the tool sides you hand-picked in RSJointEdit (swapped tools mean the robot stands on the other side), then the base saved on the bar (a Flip of an earlier run, or a base picked there in RSIKKeyframe; this is the same rule RSIKKeyframe applies on entry, so a flip now sticks across runs), else the more open side of the bar. The summary names every bar whose side came from one of these.
 - **Walk-through of the undecided bars.** Bars with nothing to go by are then visited one by one, before the Continue / Flip prompt: each is selected and the viewport zooms onto it, its base is marked in red (dot + heading line) and the other side in grey, and the command line asks **Keep / Flip / KeepRest** (Enter = Keep). Esc stops the walk-through; the bars not reached stay "undecided" in the prompt and the summary. The viewport is put back afterwards.
 - **FlipAll / FlipOne** at the off-ramp prompt move bases to the other side of their bar (FlipOne asks for the bar: click its centre line or tube; only bars with a placed base are pickable). The saved base frame and the L/R tool sides follow the flip; a flip also clears any hand-picked tool side, since it is you re-deciding the approach.
-- **BaseSearch** at the collision-options prompt (one answer for the whole batch, remembered for the session; RSIKKeyframe asks the same question and does the same with it) decides what a bar that fails at its placed base gets next: **Single** nothing; **Random** up to `IK_BASE_SAMPLE_MAX_ITER` random bases within `IK_BASE_SAMPLE_RADIUS`, same heading; **Optimised** (the default, `config.IK_BASE_SEARCH`) up to `IK_BASE_SEARCH_MAX_PROPOSALS` bases from the base search (`core.base_search`). Each base is confirmed by the IK chain; the summary lists every bar solved at a base other than the placed one.
+- **BaseSearch** at the collision-options prompt (one answer for the whole batch, remembered for the session; RSIKKeyframe asks the same question and does the same with it) decides what a bar that fails at its placed base gets next: **Single** nothing; **Random** up to `IK_BASE_SAMPLE_MAX_ITER` random bases within `IK_BASE_SAMPLE_RADIUS`, same heading; **Optimised** (the default, `config.IK_BASE_SEARCH`) up to `IK_BASE_SEARCH_MAX_PROPOSALS` bases from the base search (`core.base_search`). Each base is confirmed by the IK chain; the summary lists every bar solved at a base other than the placed one. The search first tries every ground cell at its cheapest heading. Only after that, the cells that collided there are tried at up to `IK_BASE_SEARCH_HEADINGS_PER_CELL` (10) more headings, at least 20° apart (two passes; [base_search.md](base_search.md)). It checks Cindy against Alice and Belle at every base, not once. A placed base that collides at home keeps only its direct neighbours out of the search, not the full spacing. Before these fixes (30 Nov 2026), B165, B39, B40, B47, B48 and B52 failed in the batch with 0 proposals, and B50 after 10 proposals, although each had a working base within 90° and 1000 mm.
 - Bars whose side is still the open-ground guess after the walk-through are flagged **"Side undecided — verify the side"** in the summary popup; bars whose base could not reach its guide line because the ground ran out before the standoff are listed separately. The per-bar diagnosis is printed to the command line.
 - The two preview layers (base guides, base frames) are still cleared on **every** exit path: solved, ESC at any prompt, SaveAndExit, or an exception, so leftovers of an aborted single-bar run never survive a batch. The saved base frames on the bars are untouched.
 

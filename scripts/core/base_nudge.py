@@ -1,10 +1,11 @@
 """Nudge Cindy's base until one IK branch of a bar's keyframe chain is clear: ResolveCollision in RSIKKeyframe.
 
-When the chain fails at a base, InspectCandidates shows the IK branch pairs of the failing movement. ResolveCollision
-takes one of them and moves the base a little -- x, y and a turn about the ground normal -- until the chain on that
+When the chain fails at a base, InspectCandidates shows every chain of IK branches there (`chain_table`), and
+ResolveCollision takes one of them and moves the base a little; RSIKKeyframe's ranked solve and post-optimise run the
+same search on their own. It moves the base a little -- x, y and a turn about the ground normal -- until the chain on that
 branch (approach, assembled, retreat) keeps every pair the base can change at least `config.BASE_NUDGE_CLEARANCE_M`
-apart, as PyBullet measures it. tamp's chain solver then decides at the new base (`final_chain`): nothing here
-accepts a pose by itself.
+apart, as PyBullet measures it. The poses kept are the followed ones at the new base, after the wrist 1 check and
+compas_fab's full collision check (`full_check`).
 
 The goal is the smallest distance D(u) over those pairs. `raise_clearance` raises it by a trust-region sequential
 linear program: forward-difference gradients of every pair near the minimum, one `scipy.optimize.linprog` per step
@@ -14,7 +15,8 @@ Once clear, a second run of the same search makes room (`config.BASE_NUDGE_BODY_
 distance of Cindy's body (`BaseGroups.body_world`) towards that room, every pair keeping the clearance as a floor.
 
 - `frame_at`, `turn_centre`, `raise_clearance`, `Trial`, `Outcome`, `branch_change`, `MESSAGES`: numpy and scipy.
-- `base_groups`, `chain_table`, `ChainProbe`, `final_chain`: the lent planner (compas_fab, PyBullet) and tamp.
+- `base_groups`, `branch_pairs`, `chain_table`, `ChainProbe`, `full_check`: the lent planner (compas_fab, PyBullet)
+  and tamp.
 """
 
 from __future__ import annotations
@@ -86,9 +88,6 @@ MESSAGES = {
     "start_branch": "At your base {detail} cannot be followed, so ResolveCollision cannot start.",
     "fixed": "{pairs} overlap with the tools at their targets: no IK branch or base can fix that. Move the tool or "
              "the bar.",
-    "unreachable": "No approach branch leads to candidate {index}/{count} (the solver would switch arm "
-                   "configuration on the way); try another candidate.",
-    "chain": "The branch is clear here, but the IK chain still fails at {pose}; the pairs are on the command line.",
     "floor": "Moving further would bring another pair under BASE_NUDGE_CLEARANCE_M.",
     "room_optimum": "Moving the base further adds no room.",
     "room_steps": "Stopped after {steps} steps (BASE_NUDGE_MAX_STEPS); the room was still growing.",
@@ -142,6 +141,24 @@ def frame_at(seed_mm, u, centre_mm, rho_m: float) -> np.ndarray:
     shift = np.eye(4)
     shift[:2, 3] = (1000.0 * dx, 1000.0 * dy)
     return np.asarray(seed_mm, dtype=float) @ shift @ turn
+
+
+def nudge_of(seed_mm, frame_mm, centre_mm, rho_m: float) -> np.ndarray:
+    """The nudge `u` that `frame_at` turns into `frame_mm`: its inverse, for a frame in the seed's plane.
+
+    Args:
+        seed_mm, centre_mm, rho_m: As `frame_at`.
+        frame_mm: A base frame (4, 4), mm, moved in the seed's plane and turned about its normal.
+
+    Returns:
+        np.ndarray: (dx, dy, rho * d_alpha) in metres.
+    """
+    local = np.linalg.solve(np.asarray(seed_mm, dtype=float), np.asarray(frame_mm, dtype=float))
+    angle = float(np.arctan2(local[1, 0], local[0, 0]))
+    centre = np.asarray(centre_mm, dtype=float)[:2]
+    # frame_at's local transform is shift @ turn: rotation R, translation shift + centre - R centre.
+    shift = local[:2, 3] - (centre - local[:2, :2] @ centre)
+    return np.array([shift[0] / 1000.0, shift[1] / 1000.0, angle * float(rho_m)])
 
 
 # --- --- --- --- --- RAISING THE SMALLEST DISTANCE --- --- --- --- ---
@@ -622,7 +639,8 @@ def chain_state(movements: Mapping[str, object], chain: Chain, role: str, frame_
 
 @dataclass
 class ChainTable:
-    """The chains at the seed base, for one failing movement's candidates (`chain_table`).
+    """The chains at a base, per candidate of one role (`chain_table`); the ranked solve and InspectCandidates
+    ask for "M1": one chain per approach pair.
 
     Attributes:
         chains: Per candidate of the failing movement, in its order, the best chain through it, or None when no
@@ -633,6 +651,55 @@ class ChainTable:
 
     chains: List[Optional[Chain]]
     fixed: Dict[Tuple[str, str, str], float]
+
+
+def branch_pairs(planner, movement, base_mm, groups: Tuple[str, str]) -> dict:
+    """Every ssik branch pair of one keyframe movement at a base, as joint values, without any collision check.
+
+    A candidate is the core's joints, ``{"joints": {name: value}}`` for both arms' 12 joints: a pair differs from the
+    movement's state only in those, and `chain_table` places them into the core's scene to measure them. No compas
+    state per pair: one is a deep copy of the whole scene (175 bodies, about 76 ms), and 64 pairs per pose made the
+    copies about 90% of a chain ranking.
+
+    Args:
+        planner: The lent planner.
+        movement: The keyframe movement: its `start_state` and `target_ee_frames`.
+        base_mm: The base frame (4, 4), mm.
+        groups: The (left, right) planning groups.
+
+    Returns:
+        dict: {"branch_counts": {"left": n, "right": m}, "candidates": [{"joints": {...}}, ...]}, every left branch
+        with every right one.
+    """
+    from compas_fab.robots import RobotCellState  # noqa: PLC0415
+    from husky_assembly_tamp.keyframe import config as tamp_config  # noqa: PLC0415
+    from husky_assembly_tamp.keyframe import dual_arm_ik  # noqa: PLC0415
+    from husky_assembly_tamp.keyframe.ik_keyframe import frame_to_mm4  # noqa: PLC0415
+
+    # * tamp's ssik query reads the arms' base links from a state pushed into PyBullet: the movement's state at this
+    #   base. Its bodies and tools are shared, not copied (read-only here; the base frame is a new one).
+    start = movement.start_state
+    configuration = start.robot_configuration or planner.client.robot_cell.default_cell_state().robot_configuration
+    seed = RobotCellState(robot_configuration=configuration.copy(), tool_states=start.tool_states,
+                          rigid_body_states=start.rigid_body_states)
+    dual_arm_ik.apply_base_frame_mm(seed, base_mm)
+    targets = movement.target_ee_frames
+    # ? tamp's own ssik query (private): the same branches its solver and enumerator see.
+    branches, _names, _targets = dual_arm_ik._ssik_branch_data(
+        planner, seed, base_mm, frame_to_mm4(targets["left"]), frame_to_mm4(targets["right"]),
+        tamp_config.IK_TOLERANCE_POSITION, tamp_config.IK_TOLERANCE_ORIENTATION, tuple(groups))
+    joints = {side: [dict(zip(found.joint_names, (float(v) for v in found.joint_values))) for found in configurations]
+              for side, configurations in branches.items()}
+    candidates = [{"joints": {**left, **right}} for left in joints["left"] for right in joints["right"]]
+    return {"branch_counts": {side: len(found) for side, found in branches.items()}, "candidates": candidates}
+
+
+def _candidate_joints(candidate) -> Dict[str, float]:
+    """A candidate's joints: `branch_pairs`' own, or read once from a tamp candidate's compas state."""
+    if "joints" in candidate:
+        return candidate["joints"]
+    configuration = candidate["state"].robot_configuration
+    return dict(zip(configuration.joint_names, (float(v) for v in configuration.joint_values)))
 
 
 def chain_table(planner, store: dict, robot_id: str, movements: Mapping[str, object], scenes: Mapping[str, object],
@@ -659,48 +726,62 @@ def chain_table(planner, store: dict, robot_id: str, movements: Mapping[str, obj
         groups: The (left, right) planning groups.
     """
     from husky_assembly_tamp.keyframe import dual_arm_ik  # noqa: PLC0415
-    from husky_assembly_tamp.keyframe.ik_keyframe import frame_to_mm4  # noqa: PLC0415
     from core import process_planning  # noqa: PLC0415
+
+    from scaffolding_assembly_core.geometry import Pose  # noqa: PLC0415
+    from scaffolding_assembly_core.mirrors.compas import filled  # noqa: PLC0415
+    from core.process_display import place  # noqa: PLC0415
 
     rcell = planner.client.robot_cell
     sides = tuple(zip(("left", "right"), groups))
+    base_m = np.array(seed_mm, dtype=float)
+    base_m[:3, 3] /= 1000.0
+    base_pose = Pose.from_matrix(base_m)
+    # * A chain's poses as full compas configurations (the boundary to tamp and compas_fab: `ChainProbe`,
+    #   `chain_state`): each movement's configuration with the chain's joints (the core's `filled`).
+    default = rcell.default_cell_state().robot_configuration
+    templates = {role: movements[role].start_state.robot_configuration or default for role in ROLES}
     results = dict(enumerated)
     for role in ROLES:
         if role not in results:
-            targets = movements[role].target_ee_frames
-            results[role] = dual_arm_ik.enumerate_ssik_candidate_pairs(
-                planner, movements[role].start_state, seed_mm, frame_to_mm4(targets["left"]),
-                frame_to_mm4(targets["right"]), groups=groups)
+            results[role] = branch_pairs(planner, movements[role], seed_mm, groups)
     # * Per role and arm, the distinct branches; per role, the candidate state of each (left, right) pair, and
     #   each candidate's pair, in the candidates' order.
+    group_names = {side: list(rcell.get_configurable_joint_names(group)) for side, group in sides}
     branches, pairs, indices = {}, {}, {}
     for role in ROLES:
         branches[role] = {"left": [], "right": []}
         pairs[role], indices[role] = {}, []
         for candidate in results[role]["candidates"]:
+            joints = _candidate_joints(candidate)
             index = []
-            for side, group in sides:
-                values = tuple(round(v, 9) for v in group_values(candidate["state"], group, rcell))
+            for side, _group in sides:
+                values = tuple(round(joints[name], 9) for name in group_names[side])
                 found = branches[role][side]
                 if values not in found:
                     found.append(values)
                 index.append(found.index(values))
-            pairs[role][tuple(index)] = candidate["state"]
+            pairs[role][tuple(index)] = joints
             indices[role].append(tuple(index))
 
-    def forward(role_from: str, role_to: str, side: str, i: int) -> int:
+    def forward(role_from: str, role_to: str, side: str, i: int) -> Optional[int]:
+        """The branch of `role_to` nearest branch `i` of `role_from`; None where the arm has none at `role_to`."""
         options = [SimpleNamespace(joint_values=list(v)) for v in branches[role_to][side]]
+        if not options:
+            return None
         nearest = dual_arm_ik._nearest_cfg(options, list(branches[role_from][side][i]))
         return options.index(nearest)
 
-    # * One chain per approach pair: its pair at each role.
+    # * One chain per approach pair: its pair at each role. None where an arm has no branch at a later pose.
     chains = {}
     for start in pairs["M1"]:
         at, path = start, {"M1": start}
         for role_from, role_to in (("M1", "M2"), ("M2", "M3")):
             at = tuple(forward(role_from, role_to, side, i) for side, i in zip(("left", "right"), at))
+            if None in at:
+                break
             path[role_to] = at
-        if all(path[role] in pairs[role] for role in ROLES):
+        if all(path.get(role) in pairs[role] for role in ROLES):
             chains[start] = path
     # * The distances of each pair a chain uses, one role at a time (a check is valid until the next sync).
     measured, fixed = {}, {}
@@ -708,13 +789,14 @@ def chain_table(planner, store: dict, robot_id: str, movements: Mapping[str, obj
         needed = sorted({path[role] for path in chains.values()})
         if not needed:
             continue
-        state = pairs[role][needed[0]]
-        scene = process_planning.state_scene(scenes[role], robot_id, state)
+        # * The core's scene of this pose, the robot at the base with the first pair's joints; each pair's joints
+        #   go into the core's check of that scene.
+        scene = scenes[role].copy()
+        place(scene, robot_id, base_pose, pairs[role][needed[0]])
         check, joint_names, _values = process_planning.arm_check(store, scene, robot_id, band, base_moves=True,
                                                                  log=log)
         for pair in needed:
-            configuration = pairs[role][pair].robot_configuration
-            values = [float(configuration[name]) for name in joint_names]
+            values = [float(pairs[role][pair][name]) for name in joint_names]
             found = {}
             for (a, b), distance in check.distances(values, signed=True).items():
                 if depends(a, b):
@@ -729,7 +811,7 @@ def chain_table(planner, store: dict, robot_id: str, movements: Mapping[str, obj
         for path in chains.values():
             if path[failing] != index:
                 continue
-            chain = Chain({role: pairs[role][path[role]].robot_configuration.copy() for role in ROLES},
+            chain = Chain({role: filled(templates[role], pairs[role][path[role]]) for role in ROLES},
                           {key: value for role in ROLES for key, value in measured[(role, path[role])].items()})
             if best is None or chain.lowest(band) > best.lowest(band):
                 best = chain
@@ -760,7 +842,7 @@ class ChainProbe:
             chain: The chain to follow (`chain_table`).
             seed_mm: The seed base frame (4, 4), mm.
             snap: point_mm -> (ground point mm, normal), or (None, None) off the ground.
-            home_check: `base_search.HomeCheck`: None where the robot, arms at home, collides.
+            home_check: frame -> None where the robot, arms at home, collides (`process_planning.home_check`).
             depends: `BaseGroups.depends`.
             groups: The (left, right) planning groups.
             band: Distances are listed up to this, metres.
@@ -847,55 +929,23 @@ class ChainProbe:
 
 # --- --- --- --- --- THE FINAL CHECK --- --- --- --- ---
 
-def final_chain(planner, ordered, frame_mm, followed: Mapping[str, object], *, check_collision: bool,
-                verbose_pairs: bool, groups: Tuple[str, str]):
-    """tamp's chain solver at the resolved base, told to try the followed approach branch first.
+def full_check(planner, states: Mapping[str, object]) -> Tuple[str, str]:
+    """compas_fab's full collision check of a chain's poses (tamp's own, CC.1 to CC.5), before they are kept.
 
-    1. ssik's own joints for that branch at this base: the enumerated approach pair nearest the followed joints,
-       wrapped (ssik returns raw angles, and joint 1 may run past +-pi), within 1 degree.
-    2. `solve_keyframe_chain` with those 12 joints as `home_conf_12`: the cold approach solve tries its
-       collision-free pairs nearest-first to it, so this branch first; assembled and retreat chain from it as always.
-    3. Every solved pose compared with the followed one (wrapped, 2 degrees): the solver picks assembled and retreat
-       by nearness to the pose before, which may pick another branch than the one the nudge cleared.
+    The chain is chosen and moved on the core's distances alone (`chain_table`, `ChainProbe`); this is the one check
+    of the joints that are saved with the planner's own collision check, so a pose the two would judge differently is
+    never kept.
 
     Args:
         planner: The lent planner.
-        ordered: [(role, movement), ...] for M1, M2, M3.
-        frame_mm: The resolved base (4, 4), mm.
-        followed: Role -> the followed state at that base (`Trial.data.states`, or the chain's at the seed).
-        check_collision, verbose_pairs: As `_solve_chain_with_sampling` passes them.
-        groups: The (left, right) planning groups.
+        states: Role -> the pose's state ("M1", "M2", "M3"), e.g. `Trial.data.states`.
 
     Returns:
-        tuple: (solved {role: state} or None, the role that failed or "", the roles the solver put on another
-        branch than the followed one). The role is "M1" also when step 1 finds no matching pair.
+        tuple: ("", "") when every pose passes; else (the first role that fails, why).
     """
-    from husky_assembly_tamp.keyframe import dual_arm_ik, ik_keyframe  # noqa: PLC0415
-
-    rcell = planner.client.robot_cell
-
-    def both(state):
-        """The 12 arm joints, left then right: the order `home_conf_12` takes."""
-        return np.asarray([v for group in groups for v in group_values(state, group, rcell)])
-
-    first = both(followed["M1"])
-    movement = dict(ordered)["M1"]
-    targets = movement.target_ee_frames
-    found = dual_arm_ik.enumerate_ssik_candidate_pairs(
-        planner, movement.start_state, frame_mm, ik_keyframe.frame_to_mm4(targets["left"]),
-        ik_keyframe.frame_to_mm4(targets["right"]), groups=groups)["candidates"]
-    raw = [both(c["state"]) for c in found]
-    gaps = [float(np.max(np.abs(wrapped(values - first)))) for values in raw]
-    if not raw or min(gaps) > np.radians(1.0):
-        return None, "M1", []
-    prefer = raw[int(np.argmin(gaps))]
-    done = []
-    solved = ik_keyframe.solve_keyframe_chain(
-        planner, ordered, frame_mm, check_collision=check_collision, verbose_pairs=verbose_pairs,
-        after_solve=lambda role, _state: done.append(role), home_conf_12=[float(v) for v in prefer])
-    if solved is None:
-        roles = [role for role, _movement in ordered]
-        return None, roles[len(done)] if len(done) < len(roles) else roles[-1], []
-    elsewhere = [role for role in solved
-                 if float(np.max(np.abs(wrapped(both(solved[role]) - both(followed[role]))))) >= np.radians(2.0)]
-    return solved, "", elsewhere
+    for role in ROLES:
+        try:
+            planner.check_collision(states[role], options={"full_report": False, "verbose": False})
+        except Exception as exc:  # noqa: BLE001 -- compas_fab's CollisionCheckError, or a check that cannot run
+            return role, str(exc) or type(exc).__name__
+    return "", ""

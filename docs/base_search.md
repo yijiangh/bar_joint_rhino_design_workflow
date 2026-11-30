@@ -14,14 +14,28 @@ The search only proposes bases. Every proposal is accepted or rejected by the fu
 2. **Descent from the seed** (section 5). If it moves the base, that is proposal 1; solve the chain there.
 3. Only now the **ground grid** is computed (section 4): every cell within the search radius, at its cheapest
    allowed heading, sorted by arm cost. Closed form, no planner, a few milliseconds.
-4. **Walk the sorted cells**, cheapest first. Per cell, one collision check with the arms at home:
-   - collides: skip it (red circle) and keep the cells within 75 mm out of the walk;
+4. **Walk the sorted cells**, cheapest first (pass 1). Per cell, one collision check with the arms at home, at its
+   cheapest heading:
+   - collides: skip it (red circle) and keep the cells within 75 mm out of this pass;
    - free: run a descent from it, propose the result, solve the chain there.
 5. If the chain fails again, continue the walk from where it stopped, skipping cells near earlier proposals.
+6. **Pass 2**, once pass 1 is used up: walk again over the cells that collided at their cheapest heading, or were
+   kept out beside one that did, and check each at up to 10 of its allowed headings (`HEADINGS_PER_CELL`), cheapest
+   first and at least 20 degrees apart. The first clear heading starts a descent and a proposal, as in pass 1.
+   A robot that collides facing one way often stands clear turned, but such a base is a worse one: the chain fails
+   there more often. So these cells come only after every cell that is clear at its best heading, and do not keep
+   those out with their spacing.
+7. A seed that collides with the arms at home keeps only its neighbours (75 mm) out of pass 1, as any colliding
+   cell. A seed where the chain failed keeps the full spacing (200 mm).
+8. **Near misses.** After each base the chain was tried at, the search asks how near it came (the best chain's
+   smallest distance, from the ranked solve). Within 5 mm of clear (`NEAR_MISS_MM`), the next proposals keep only
+   one grid cell (75 mm) away from it instead of 200 mm: a working base is often a turn or a few cm away. B52:
+   proposal 1 at 0.8 mm, a base 130 mm from it at 14.8 mm, which the 200 mm spacing kept out of the search.
 
 Nothing is random. The next start is the cheapest unused cell, not a random location.
 
-Limits: 10 proposals (`MAX_PROPOSALS`), 300 grid-cell checks (`MAX_CHECKS`; the descents' own checks come on top).
+Limits: 10 proposals (`MAX_PROPOSALS`), 300 grid-cell checks per pass (`MAX_CHECKS`; the descents' own checks
+come on top; in pass 2 a cell costs up to 10 checks).
 
 ## 2. Geometry of one arm and one target
 
@@ -91,7 +105,19 @@ $$
 C = k \left(1 - \frac{\min(\delta, \delta_0)}{\delta_0}\right)^2 .
 $$
 
-**Total**: $J = E + C$. A base that cannot be used gets $J = 1000$ (section 5).
+**Room to drive in** (`drive_cost`). The robot drives to its base straight, forward or backward. With the arms at
+home, it is moved $s = 100$ mm forward and $s$ backward along its heading (`IK_BASE_SEARCH_DRIVE_MM`). Each way costs
+as $C$ at the moved pose, with weight $k_d = 0.25$ (`IK_BASE_SEARCH_DRIVE_WEIGHT`), and $k_d$ where the moved robot
+collides. One free way is enough, so the cheaper way counts:
+
+$$
+D = \min\big(C_{k_d}(\delta_{+s}),\ C_{k_d}(\delta_{-s})\big).
+$$
+
+Two planner calls per base costed (the seed, each grid cell a descent starts from, every descent step). It is a
+cost, not a rule: a base with no room either way is still proposed when nothing better is found.
+
+**Total**: $J = E + C + D$. A base that cannot be used gets $J = 1000$ (section 5).
 
 **Grid ranking** (`ranked_cells`). Ground points on a 50 mm grid (where grounds overlap in plan, the highest),
 within 1000 mm of the seed in plan. Per cell, headings within 90 degrees of the seed's heading and passing the
@@ -128,16 +154,19 @@ start; for the seed's descent nothing is then proposed.
 **Home check** (`HomeCheck`). The robot with its arms at the home configuration, on the retreat scene (the new
 bar in place and let go). Two checks:
 
-- **Once, at the first base**: the robot against itself and its own tools (compas_fab's CC.1 and CC.2). This does
-  not depend on the base. If the home pose collides here, every base is ruled out.
-- **Per base**: the robot and its tools against the scene's bodies: bars, joints, ground (CC.3 to CC.5).
+- **Once, at the first base**: the robot's links against each other (compas_fab's CC.1). This does not depend on
+  the base. If the home pose collides here, every base is ruled out.
+- **Per base**: everything else. The robot against its own tools and against the other robots (CC.2: the core
+  mirror holds Alice and Belle as tools of this planner), its tools against the other robots (the mirror's CC.6),
+  and the robot and its tools against the scene's bodies: bars, joints, ground (CC.3 to CC.5).
 
-**Known limitation: other robots are not checked by the base search.** A support robot standing where this robot
-would stand, or in its tools' way, does not rule a base out here. Only the keyframe IK solved at the proposed base
-checks against other robots (CC.2 for the arms, CC.6 for the tools), and fails there. The once-only check skips
-CC.6 on purpose (`_skip_cc6`): the other robots stand still while the base moves, so one answer at the first base
-would be wrong for the rest. (Its CC.2 does pair the robot's links with the other robots too, but only as they
-stand from the first base: a link hitting another robot there rules out every base.)
+The search uses `HomeCheck` only to rank and propose. Every base the IK then tries, proposed or not, is checked
+again with the arms at home where the way home ends (`process_planning.home_check`): the process's R_home joints in
+the R_home scene with the core's check, as the execution monitor plans the way home, other robots included.
+
+Until 30 Nov 2026 CC.2 was part of the once-only check. Because CC.2 pairs the robot with the other robots, a placed
+base overlapping Alice or Belle then ruled out every base of the search ("the robot collides with itself at home,
+whatever the base"): B165, B39, B47 and B48 failed with 0 proposals, although each had a working base nearby.
 
 ## 6. Reading the debug trace
 

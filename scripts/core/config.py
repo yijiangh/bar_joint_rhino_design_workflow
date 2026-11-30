@@ -258,9 +258,11 @@ IK_STALE_COLOR = (230, 160, 30)  # amber
 #: RSIKKeyframe and RSIKKeyframeAll do not accept the chain at that base, CheckIK marks the bar as needing
 #: recalculation (red, ``COLLISION_COLOR``), and RSExportProcess stops before writing, naming each pose.
 OWN_TOOL_MIN_GAP_M = 0.001
-#: RSIKKeyframe > InspectCandidates > ResolveCollision (`core.base_nudge`): it moves the base until every pair the
-#: base can change keeps this gap, in metres as PyBullet measures it (about 3 mm true), on all three keyframes of the
-#: candidate's chain. The same scale as OWN_TOOL_MIN_GAP_M, so a resolved chain also passes the wrist 1 flag.
+#: The one clearance rule of the keyframe chain, in metres as PyBullet measures it (about 3 mm true): every pair the
+#: base can change keeps this on all three keyframes. RSIKKeyframe's ranked solve accepts a chain only with it (moving
+#: the base to reach it, as ResolveCollision does, when a chain holds but is closer), ResolveCollision and
+#: post-optimise move the base until it holds, and CheckIK's tolerance measures how far the base may miss before it
+#: breaks. The same scale as OWN_TOOL_MIN_GAP_M, so such a chain also passes the wrist 1 flag.
 BASE_NUDGE_CLEARANCE_M = 0.001
 #: How far ResolveCollision may move the base origin (mm) and turn it (degrees) from the base the user picked.
 BASE_NUDGE_MAX_MM = 150.0
@@ -275,6 +277,24 @@ BASE_NUDGE_MAX_BRANCH_DEG = 45.0
 #: BASE_NUDGE_CLEARANCE_M, the limits above still hold, and where the room cannot be reached it keeps the most it
 #: found. 0 = off (the base stops as soon as the chain is clear).
 BASE_NUDGE_BODY_ROOM_M = 0.05
+#: RSIKKeyframe's Optimize (and PostOptimize on a chain from tamp's solver): the IK branch with the most clearance at
+#: that base replaces the chain on screen when it keeps at least this much more, metres (`_post_optimize`). The ranked
+#: solve (`_solve_chain_ranked`) already takes the clearest chain.
+IK_BRANCH_MIN_GAIN_M = 0.0005
+#: The first default of the collision options' PostOptimize toggle (the last answer is remembered for the session):
+#: after a chain solves, run ResolveCollision's two passes on it -- every pair to BASE_NUDGE_CLEARANCE_M (which the
+#: ranked solve's chain keeps already), then Cindy's body to BASE_NUDGE_BODY_ROOM_M -- moving the base within
+#: BASE_NUDGE_MAX_MM / BASE_NUDGE_MAX_DEG.
+IK_POST_OPTIMIZE = False
+#: RSIKMaintenance > CheckIK > Tolerance (`core.base_tolerance`): how far Cindy's base may miss its saved spot before
+#: the saved IK chain (approach, assembled, retreat, the bar held) collides or leaves its branch. One sigma of the
+#: drive's error: forward mm, sideways mm, turn degrees (lab drives, 26 Nov 2026: median 4 mm / 1.0 deg, 90th
+#: percentile 9 mm / 2.4 deg). A pose at a moved base passes while every pair the base can change keeps
+#: BASE_NUDGE_CLEARANCE_M, as ResolveCollision asks (so wrist 1 keeps its gap to its own tool too). Only the three
+#: keyframe poses are checked, not the straight insert and retreat motions between them.
+BASE_TOLERANCE_SIGMA = (10.0, 10.0, 1.5)
+#: CheckIK names the bars whose base holds less than this many sigmas.
+BASE_TOLERANCE_WARN_SIGMA = 2.0
 
 # ---------------------------------------------------------------------------
 # Base-placement guide lines (core.base_guide_geom / core.base_guide_viz)
@@ -622,8 +642,20 @@ IK_BASE_SEARCH_PREFERRED_EXTENSION = 0.65  # shoulder-to-wrist distance over rea
 # WEIGHT at contact (the arm cost runs from 0 to 1). 0 mm = off.
 IK_BASE_SEARCH_CLEARANCE_MM = 300.0
 IK_BASE_SEARCH_CLEARANCE_WEIGHT = 0.25
+# Room to drive in: Cindy (arms at home) moved this far forward and this far backward along
+# her heading; each way costs as the clearance above at the moved pose (the full WEIGHT where
+# she collides there), and the cheaper way is added to the base's cost: she drives in
+# straight, so one free way is enough. 0 = off. Two planner calls per base costed.
+IK_BASE_SEARCH_DRIVE_MM = 100.0
+IK_BASE_SEARCH_DRIVE_WEIGHT = 0.25
 IK_BASE_SEARCH_SPACING_MM = 200.0         # a later proposal starts this far from the earlier ones
 IK_BASE_SEARCH_MAX_CHECKS = 300           # grid cells collision-checked per run, ~12 ms each
+# Headings a grid cell is collision-checked at before it is given up: its cheapest first, then
+# the next cheapest at least 20 deg apart; 10 covers every heading within FACING_DEG (90) of
+# the placed one. A base that collides facing one way often stands clear turned (B40, B52:
+# 5 of 36 reachable headings clear, not the cheapest; 6 headings missed them). Up to this
+# many planner calls (~12 ms each) per colliding cell.
+IK_BASE_SEARCH_HEADINGS_PER_CELL = 10
 IK_BASE_SEARCH_REFINE_EVALS = 40          # cost evaluations of the descent per proposal; 0 = none
 # DEBUG view of what the search did: an arrow where a cost was computed, a green / red
 # circle where a collision check ran, a line along each descent. See core.base_search_viz.

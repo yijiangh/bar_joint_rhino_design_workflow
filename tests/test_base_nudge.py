@@ -37,6 +37,14 @@ def test_a_turn_keeps_the_centre_where_it_was_and_the_ground_plane():
     assert np.degrees(np.arccos(np.clip(turned[:3, 0] @ SEED[:3, 0], -1, 1))) == pytest.approx(10.0)
 
 
+def test_nudge_of_undoes_frame_at():
+    from core.base_nudge import nudge_of
+
+    centre = (300.0, 100.0)
+    for u in ((0.0, 0.0, 0.0), (0.012, -0.004, 0.0), (-0.003, 0.02, 0.5 * np.radians(4.0))):
+        assert np.allclose(nudge_of(SEED, frame_at(SEED, u, centre, 0.5), centre, 0.5), u)
+
+
 def test_turn_centre_is_the_targets_centroid_in_the_seeds_plane():
     local = np.array([[400.0, 300.0, 900.0], [400.0, -300.0, 900.0], [600.0, 300.0, 700.0], [600.0, -300.0, 700.0]])
     world = (SEED @ np.c_[local, np.ones(4)].T).T[:, :3]
@@ -208,8 +216,7 @@ def test_the_shoulder_by_the_jacobian_the_spread_and_the_limits():
 
 def test_every_stop_has_a_message():
     for key in ("optimum", "stalled", "steps", "stopped", "evaluations", "bound", "ground", "home", "reach", "branch",
-                "start_home", "start_ground", "start_branch", "fixed", "unreachable", "chain", "floor", "room_optimum",
-                "room_steps"):
+                "start_home", "start_ground", "start_branch", "fixed", "floor", "room_optimum", "room_steps"):
         assert key in base_nudge.MESSAGES
 
 
@@ -338,35 +345,28 @@ def _reach_chain(setup, process):
         chain = table.chains[index]
         assert chain is not None
         yield SimpleNamespace(planner=planner, movements=movements, scenes=scenes, groups=groups, moving=moving,
-                              band=band, table=table, chain=chain, store=store)
+                              band=band, table=table, chain=chain, store=store, process=process)
 
 
 def _probe(at, band):
-    from core.base_search import HomeCheck
+    from core.process_planning import home_check
 
     return base_nudge.ChainProbe(
         at.planner, at.store, "robots/cindy", at.movements, at.scenes, at.chain, np.eye(4),
         snap=lambda point: (np.asarray(point, dtype=float), np.array([0.0, 0.0, 1.0])),
-        home_check=HomeCheck(at.planner, at.movements), depends=at.moving.depends, groups=at.groups, band=band,
+        home_check=home_check(at.process, at.store, "bars/B1", log=lambda *_: None), depends=at.moving.depends,
+        groups=at.groups, band=band,
         max_mm=150.0, max_deg=10.0, branch_deg=45.0, log=lambda *_: None)
 
 
-def _solves_on_the_branch(at, outcome, probe, monkeypatch):
-    """tamp's chain solver (ssik) at the nudged base solves, every pose on the followed branch."""
-    from husky_assembly_tamp.keyframe import config as tamp_config
-
-    monkeypatch.setattr(tamp_config, "IK_BACKEND", "ssik")
-    ordered = [(role, at.movements[role]) for role in base_nudge.ROLES]
-    solved, failed, elsewhere = base_nudge.final_chain(at.planner, ordered, probe.frame(outcome.u),
-                                                       outcome.trial.data.states, check_collision=True,
-                                                       verbose_pairs=False, groups=at.groups)
-    assert solved is not None, failed
-    assert elsewhere == []
+def _passes_the_full_check(at, outcome):
+    """The followed poses at the nudged base pass compas_fab's full collision check (`base_nudge.full_check`)."""
+    assert base_nudge.full_check(at.planner, outcome.trial.data.states) == ("", "")
 
 
-def test_resolve_moves_the_base_off_a_crate_and_the_solver_takes_the_branch_there(setup, monkeypatch):
+def test_resolve_moves_the_base_off_a_crate_and_its_poses_pass_the_full_check(setup):
     """A crate 3 mm into the left forearm: the nudge moves the base until every pair the base can change keeps
-    1 mm, on the same branch, with the real home check; then tamp's chain solver (ssik) solves there on it."""
+    1 mm, on the same branch, with the real home check; the poses it followed there pass compas_fab's full check."""
     _ssik_or_skip()
     with _reach_chain(setup, _with_crate(setup)) as at:
         chain, band = at.chain, at.band
@@ -388,13 +388,13 @@ def test_resolve_moves_the_base_off_a_crate_and_the_solver_takes_the_branch_ther
         assert steps == sorted(steps)  # every accepted step raised the minimum
         moved_mm, turned_deg = probe.moved(outcome.u)
         assert 0.0 < moved_mm <= 150.0 and abs(turned_deg) <= 10.0
-        _solves_on_the_branch(at, outcome, probe, monkeypatch)
+        _passes_the_full_check(at, outcome)
 
 
-def test_the_room_pass_moves_the_body_off_a_box_and_keeps_every_pair(setup, monkeypatch):
+def test_the_room_pass_moves_the_body_off_a_box_and_keeps_every_pair(setup):
     """A box 20 mm behind the chassis, nothing overlapping: the room pass (as ResolveCollision runs it after a
-    clear) moves the base until the body keeps 50 mm, every step adding room and every pair keeping 1 mm; then tamp's
-    chain solver solves there on the branch."""
+    clear) moves the base until the body keeps 50 mm, every step adding room and every pair keeping 1 mm; the poses it
+    followed there pass compas_fab's full check."""
     _ssik_or_skip()
     with _reach_chain(setup, _with_box_behind(setup)) as at:
         assert at.chain.lowest(at.band) >= 0.001  # clear at the seed: only the room is missing
@@ -420,4 +420,81 @@ def test_the_room_pass_moves_the_body_off_a_box_and_keeps_every_pair(setup, monk
         assert steps == sorted(steps)  # every accepted step added room
         moved_mm, turned_deg = probe.moved(outcome.u)
         assert 25.0 < moved_mm <= 150.0 and abs(turned_deg) <= 10.0
-        _solves_on_the_branch(at, outcome, probe, monkeypatch)
+        _passes_the_full_check(at, outcome)
+
+
+def test_the_ranked_solve_finds_a_chain_at_least_as_clear_as_tamps_without_its_collision_checks(setup, monkeypatch):
+    """The ranked solve's core (RSIKKeyframe `_solve_chain_ranked`): every chain at a base from ssik's branches,
+    measured with the core's distances only (no compas_fab collision check), the best followed by Newton's method
+    onto the targets. It is clear, and keeps at least the clearance of the chain tamp's greedy solver picks."""
+    import time
+
+    from husky_assembly_tamp.keyframe import config as tamp_config
+    from husky_assembly_tamp.keyframe import ik_keyframe
+    from core import config
+
+    _ssik_or_skip()
+    monkeypatch.setattr(tamp_config, "IK_BACKEND", "ssik")
+    _process, _store, reach, _, rebuild = setup
+    with _reach_chain(setup, rebuild(approach=reach, assembled=reach, retreat=reach)) as at:
+        rcell = at.planner.client.robot_cell
+        real, calls = at.planner.check_collision, []
+        monkeypatch.setattr(at.planner, "check_collision", lambda *a, **k: (calls.append(1), real(*a, **k))[1])
+        started = time.perf_counter()
+        table = base_nudge.chain_table(at.planner, at.store, "robots/cindy", at.movements, at.scenes, np.eye(4), "M1",
+                                       {}, at.moving.depends, at.band, at.groups)
+        ranked_s = time.perf_counter() - started
+        monkeypatch.setattr(at.planner, "check_collision", real)
+        assert calls == []  # branches listed without a single compas_fab collision check
+        assert not table.fixed
+        chains = sorted((c for c in table.chains if c is not None), key=lambda c: -c.lowest(at.band))
+        assert chains
+        best = chains[0]
+        trial = _probe(SimpleNamespace(**{**vars(at), "chain": best}), at.band)(np.zeros(3))
+        assert trial.allowed, (trial.why, trial.detail)
+        assert trial.lowest(at.band) >= config.BASE_NUDGE_CLEARANCE_M  # the solve's rule: 1 mm, as ResolveCollision
+        assert base_nudge.full_check(at.planner, trial.data.states) == ("", "")
+
+        started = time.perf_counter()
+        solved = ik_keyframe.solve_keyframe_chain(
+            at.planner, [(role, at.movements[role]) for role in base_nudge.ROLES], np.eye(4), check_collision=True,
+            home_conf_12=config.HUSKY_DUAL_ARM_HOME_CONF_12)
+        greedy_s = time.perf_counter() - started
+        assert solved is not None
+
+        def joints(state):
+            return np.array([v for group in at.groups for v in base_nudge.group_values(state, group, rcell)])
+
+        def same(chain):
+            return all(np.max(np.abs(base_nudge.wrapped(
+                joints(base_nudge.chain_state(at.movements, chain, role, np.eye(4))) - joints(solved[role]))))
+                < np.radians(2.0) for role in base_nudge.ROLES)
+
+        greedy = next((c for c in chains if same(c)), None)
+        assert greedy is not None  # tamp's chain is one of the ranked ones
+        assert best.lowest(at.band) >= greedy.lowest(at.band)
+        print(f"ranked table {ranked_s:.2f} s ({len(chains)} chains), tamp's greedy solve {greedy_s:.2f} s")
+
+
+def test_the_home_check_is_the_monitors_home_in_the_way_homes_world(setup):
+    """`process_planning.home_check`: the R_home target joints (the fixed home the monitor plans its way home to) in
+    the R_home scene. At the fixture's base the arms at home touch nothing; a box where wrist 1 is at home fails it."""
+    from scaffolding_assembly_core.geometry import BoxShape, Geometry, Pose
+    from scaffolding_assembly_core.kinematics import link_pose
+    from scaffolding_assembly_core.process import BodySpec
+    from core import config
+    from core.process_planning import home_check, movement
+
+    _process, store, reach, _, rebuild = setup
+    process = rebuild(approach=reach, assembled=reach, retreat=reach)
+    home = movement(process, "bars/B1", "R", "R_home").target.joints["robots/cindy"]
+    names = [f"{side}_ur_arm_{joint}" for side in ("left", "right") for joint in (
+        "shoulder_pan_joint", "shoulder_lift_joint", "elbow_joint", "wrist_1_joint", "wrist_2_joint", "wrist_3_joint")]
+    assert [home[name] for name in names] == pytest.approx(list(config.HUSKY_DUAL_ARM_HOME_CONF_12), abs=1e-12)
+    assert home_check(process, store, "bars/B1", log=lambda *_: None)(np.eye(4)) is not None
+
+    wrist = link_pose(process.robots["robots/cindy"].urdf, Pose(), home, "left_ur_arm_wrist_1_link").position
+    box = BoxShape((0.05, 0.05, 0.05))
+    boxed = rebuild(bodies={BOX: BodySpec(BOX, Pose(tuple(wrist)), Geometry((box,), (box,)))},
+                    approach=reach, assembled=reach, retreat=reach)
+    assert home_check(boxed, store, "bars/B1", log=lambda *_: None)(np.eye(4)) is None

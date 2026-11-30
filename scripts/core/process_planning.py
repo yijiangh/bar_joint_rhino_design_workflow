@@ -163,6 +163,45 @@ def keyframe_movements(process: Process, store: dict, bar: str, log=print) -> Tu
     return mirror, out
 
 
+def home_check(process: Process, store: dict, bar: str, log=print):
+    """Cindy at a base with her arms at home, where her way home ends: does she overlap anything there?
+
+    The pose and the world the execution monitor plans the way home to: the R_home movement's target joints (the fixed
+    home, `config.HUSKY_DUAL_ARM_HOME_CONF_12`, as `process_source` writes it) in that movement's scene (the bar let
+    go, the other robots where they stand), measured with the core's check (`pose_distances`): her body, arms and
+    tools against everything, other robots included.
+
+    Args:
+        process: The document as a process.
+        store: Where the mirrors are kept.
+        bar: E.g. "bars/B12".
+
+    Returns:
+        callable: base frame (4, 4), translation in mm -> None where she overlaps something, else NaN (not measured);
+        always NaN when the process has no home joints.
+    """
+    import numpy as np
+
+    from core.process_display import place
+
+    robot_id = process.actions[f"{short(bar)}_J"].robot
+    home_movement = movement(process, bar, "R", "R_home")
+    home = dict(home_movement.target.joints.get(robot_id) or {})
+    scene = process.scene_at(home_movement)
+
+    def check(frame_mm) -> Optional[float]:
+        if not home:
+            return float("nan")
+        matrix = np.array(frame_mm, dtype=float)
+        matrix[:3, 3] /= 1000.0
+        trial = scene.copy()
+        place(trial, robot_id, Pose.from_matrix(matrix), home)
+        distances = pose_distances(store, trial, robot_id, 0.0, log=log)
+        return None if any(distance < 0.0 for distance in distances.values()) else float("nan")
+
+    return check
+
+
 # --- --- --- --- --- SUPPORT ROBOTS: HOLD AND RELEASE --- --- --- --- ---
 
 @session_log.timed()

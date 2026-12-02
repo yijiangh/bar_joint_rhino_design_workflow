@@ -188,3 +188,46 @@ def test_keep_out_regions_are_in_position_and_heading():
     assert regions.holds(60.0, 0.0, np.radians(20.0))
     assert not regions.holds(60.0, 0.0, np.radians(90.0))
     assert not regions.holds(250.0, 0.0, 0.0)
+
+
+# ---------------------------------------------------------------------------
+# BestBase: a base that works but holds too little does not end the search
+# ---------------------------------------------------------------------------
+
+def _walk(margins, more=2):
+    """The base taken from a list of bases: None = fails, else its certified margin; as the solve's loop goes."""
+    from core.base_search import BestBase
+
+    works, tried = BestBase(2.0, more), 0
+    for index, sigmas in enumerate(margins):
+        if works.given_up(index):
+            break
+        tried += 1
+        if sigmas is not None and works.add(index, sigmas, f"base {index}"):
+            break
+    return works.best and works.best[0], tried
+
+
+def test_the_first_base_with_enough_margin_ends_the_search():
+    assert _walk([None, 2.5, 3.0]) == (1, 2)
+
+
+def test_after_a_weak_base_the_search_goes_on_and_takes_a_better_one():
+    assert _walk([0.4, None, 3.0, 3.0]) == (2, 3)
+
+
+def test_when_no_base_holds_enough_the_best_of_a_few_is_taken():
+    """Two more after the first weak one, failed ones counted; then the best of those that worked, not the last."""
+    assert _walk([None, 0.4, 1.3, 0.9, 3.0]) == (2, 4)
+    assert _walk([None, None]) == (None, 2)
+
+
+def test_a_base_that_could_not_be_certified_is_taken_only_when_no_other_works():
+    from core.base_search import BestBase
+
+    alone = BestBase(2.0, 2)
+    assert alone.add(0, None, "unmeasured") and alone.best[2] == "unmeasured"
+    after = BestBase(2.0, 2)
+    assert not after.add(0, 0.4, "weak")
+    assert not after.add(1, None, "unmeasured")
+    assert after.best[2] == "weak" and after.count == 2

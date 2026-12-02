@@ -1,20 +1,14 @@
-"""Nudge Cindy's base until one IK branch of a bar's keyframe chain is clear: ResolveCollision in RSIKKeyframe.
+"""One IK branch of a bar's keyframe chain, and what limits it as Cindy's base moves.
 
-When the chain fails at a base, InspectCandidates shows every chain of IK branches there (`chain_table`), and
-ResolveCollision takes one of them and moves the base a little; RSIKKeyframe's ranked solve and post-optimise run the
-same search on their own. It moves the base a little -- x, y and a turn about the ground normal -- until the chain on that
-branch (approach, assembled, retreat) keeps every pair the base can change at least `config.BASE_NUDGE_CLEARANCE_M`
-apart, as PyBullet measures it. The poses kept are the followed ones at the new base, after the wrist 1 check and
-compas_fab's full collision check (`full_check`).
+The solve at a base ranks every chain of IK branches there (`chain_table`), and moves the base for the best one -- x, y
+and a turn about the ground normal -- until the chain (approach, assembled, retreat) keeps every pair the base can change
+at least `config.BASE_NUDGE_CLEARANCE_M` apart, as PyBullet measures it, and on to where the drive may miss the base by
+more. That is one search, `base_tolerance.raise_margin`; ResolveCollision in RSIKKeyframe runs it for a chain the user
+picks. Here is what it measures: `ChainProbe` follows the chain to a moved base and lists what is left until it fails
+(`ChainProbe.limits`). The poses kept are the followed ones, after the wrist 1 check and compas_fab's full collision
+check (`full_check`). docs/note.md section 37.
 
-The goal is the smallest distance D(u) over those pairs. `raise_clearance` raises it by a trust-region sequential
-linear program: forward-difference gradients of every pair near the minimum, one `scipy.optimize.linprog` per step
-for the step that raises the linearised minimum most, and a ratio test on the gain it really made (docs/note.md §37).
-
-Once clear, a second run of the same search makes room (`config.BASE_NUDGE_BODY_ROOM_M`): it raises the smallest
-distance of Cindy's body (`BaseGroups.body_world`) towards that room, every pair keeping the clearance as a floor.
-
-- `frame_at`, `turn_centre`, `raise_clearance`, `Trial`, `Outcome`, `branch_change`, `MESSAGES`: numpy and scipy.
+- `frame_at`, `turn_centre`, `Trial`, `branch_change`, `MESSAGES`: numpy.
 - `base_groups`, `branch_pairs`, `chain_table`, `ChainProbe`, `full_check`: the lent planner (compas_fab, PyBullet)
   and tamp.
 """
@@ -26,29 +20,9 @@ from types import SimpleNamespace
 from typing import Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
 import numpy as np
-from scipy.optimize import linprog
 
 from core import base_search  # ? read its constants when used: a stale Rhino copy may lack a new name
 
-#: Finite-difference step of the three unknowns, metres.
-STEP_M = 0.002
-#: Trust radius per unknown, metres: the first, the largest, and the one below which the search gives up.
-RADIUS_M, RADIUS_MAX_M, RADIUS_MIN_M = 0.010, 0.020, 0.0001
-#: No step is worth taking when the predicted gain is below this slope times the trust radius (metres per metre)...
-SLOPE_TOL = 0.01
-#: ... or below what PyBullet's distances can tell apart, metres: EPA (overlapping) and GJK (apart), times about 3.
-NOISE_OVERLAP_M, NOISE_APART_M = 3.0e-4, 5.0e-5
-#: A step is kept if it makes at least this share of the gain it predicted.
-ACCEPT_RATIO = 0.1
-#: With a floor (the room pass), a step's LP keeps every pair this far above it, so that a step lands inside, not on
-#: the edge where the distances' curvature would take it under (as `aim` above `need`), metres.
-FLOOR_MARGIN_M = 5.0e-4
-#: What a metre of move costs in the step's LP, in metres of clearance: a direction that raises the minimum by less
-#: than this per metre (below SLOPE_TOL, so never worth a step) stays put instead of moving at random.
-MOVE_COST = 1.0e-3
-#: How far a point of the robot moves per metre of `u`, at most (shift plus the turn at the chassis' far end):
-#: the watch band (`band_for`) must hold every pair that can become the nearest within one step.
-LIPSCHITZ = 3.0
 #: Where |sin| of the elbow (q3) or of wrist 2 (q5) is below sin 2 degrees, the arm is near a singular pose.
 SINGULAR_SIN = float(np.sin(np.radians(2.0)))
 #: Where the arm Jacobian's determinant falls below this share of the seed's, it is near a singular pose.
@@ -59,38 +33,21 @@ SINGULAR_DET_SHARE = 0.1
 #: error would swamp a 2 mm finite difference; Newton gets from 15 mm to 1e-7 in 3 iterations, where PyBullet's own
 #: link poses stop being more precise. 1e-6 keeps the finite differences' noise near 0.1 %.
 NEWTON_TOL, NEWTON_ITERATIONS, NEWTON_MAX_STEP_RAD = 1.0e-6, 25, 0.3
-#: Evaluations (trials and probes) before the search gives up, whatever else happens.
-MAX_EVALUATIONS = 250
+#: How far pairs are listed, metres: while ranking the chains at a base (anything farther ties), and while moving the base
+#: (beyond what the drive's error, 3 sigma, and one step can close).
+RANKING_BAND_M, MARGIN_BAND_M = 0.068, 0.12
 #: Pose names of the keyframe roles, for messages.
 POSES = {"M1": "approach (M1)", "M2": "assembled (M2)", "M3": "retreat (M3)"}
 ROLES = ("M1", "M2", "M3")
 
-#: The one wording of every way ResolveCollision can end, by `Outcome.status` or, for a refusal, `Outcome.why`.
+#: Why the base cannot be moved from where it is, by `Trial.why`; and the overlap no base can change.
 MESSAGES = {
-    "optimum": "Moving the base further no longer reduces the overlap.",
-    "steps": "Stopped after {steps} steps (BASE_NUDGE_MAX_STEPS); the overlap was still going down. Raise "
-             "BASE_NUDGE_MAX_STEPS in config.py to let it go further.",
-    "stopped": "Stopped by Esc after {steps} steps.",
-    "evaluations": "Stopped after {evaluations} trial bases (MAX_EVALUATIONS in core/base_nudge.py) without "
-                   "clearing it.",
-    "bound": "Reached the limit of {max_mm:.0f} mm / {max_deg:.0f} deg from your base (config BASE_NUDGE_MAX_MM / "
-             "BASE_NUDGE_MAX_DEG).",
-    "ground": "The base would leave the walkable ground.",
-    "home": "With the arms at home, the robot would hit the scene at that base.",
-    "branch": "Following this branch further would change {detail}, so it would no longer be the candidate you "
-              "picked.",
-    "reach": "Moving further, {detail} could no longer reach its target on this branch.",
-    "stalled": "The distances stopped following their slopes here (two pairs taking turns as the nearest, or "
-               "noise), so it stopped.",
-    "start_home": "At your base the robot, arms at home, already hits the scene, so ResolveCollision cannot start. "
-                  "Use RetryNewBase.",
-    "start_ground": "Your base is more than 1 mm off the walkable ground, so ResolveCollision cannot start.",
-    "start_branch": "At your base {detail} cannot be followed, so ResolveCollision cannot start.",
+    "home": "At this base the robot, arms at home, already hits the scene, so it cannot be moved from here. Try another "
+            "base.",
+    "ground": "This base is more than 1 mm off the walkable ground, so it cannot be moved from here.",
+    "branch": "At this base {detail} cannot be followed, so it cannot be moved from here.",
     "fixed": "{pairs} overlap with the tools at their targets: no IK branch or base can fix that. Move the tool or "
              "the bar.",
-    "floor": "Moving further would bring another pair under BASE_NUDGE_CLEARANCE_M.",
-    "room_optimum": "Moving the base further adds no room.",
-    "room_steps": "Stopped after {steps} steps (BASE_NUDGE_MAX_STEPS); the room was still growing.",
 }
 
 
@@ -161,15 +118,15 @@ def nudge_of(seed_mm, frame_mm, centre_mm, rho_m: float) -> np.ndarray:
     return np.array([shift[0] / 1000.0, shift[1] / 1000.0, angle * float(rho_m)])
 
 
-# --- --- --- --- --- RAISING THE SMALLEST DISTANCE --- --- --- --- ---
+# --- --- --- --- --- ONE TRIAL BASE --- --- --- --- ---
 
 @dataclass
 class Trial:
-    """What `evaluate(u)` found at one nudge.
+    """What a `ChainProbe` found at one nudge.
 
     Attributes:
         allowed: The base may be used: inside the bounds, on the ground, home clear, every arm on its branch.
-        why: Why not, a key of `MESSAGES` ("bound", "ground", "home", "reach", "branch").
+        why: Why not: "bound", "ground", "home", "reach" or "branch".
         detail: Words for the message, e.g. "the left arm's elbow at assembled (M2)".
         distances: (role, part, part) -> metres, signed (below 0: overlap), of every pair the base can change that
             is within the band, e.g. {("M1", "robots/cindy/left_ur_arm_forearm_link", "bars/B12"): -0.0031}.
@@ -191,34 +148,6 @@ class Trial:
         return nearest_key(self.distances)
 
 
-@dataclass
-class Outcome:
-    """How `raise_clearance` ended.
-
-    Attributes:
-        status: "clear" (every pair has the clearance), "optimum" (no move within reach raises the minimum),
-            "stalled" (the model promised more than the distances gave), "refused" (refused bases in the way, or
-            "floor": a pair would come under the floor; see `why`), "steps" (step limit), "evaluations"
-            (MAX_EVALUATIONS), "stopped" (Esc), "start" (the start itself is not allowed; see `why`).
-        u: The nudge reached, (3,) metres: the best allowed one.
-        trial: The evaluation at `u`.
-        steps: Accepted steps.
-        why, detail: The refusal behind a "refused" or "start" stop, as in `Trial`.
-    """
-
-    status: str
-    u: np.ndarray
-    trial: Trial
-    steps: int
-    why: str = ""
-    detail: str = ""
-
-
-def band_for(aim: float) -> float:
-    """The watch band: list every pair up to this distance, metres, so none can become the nearest unseen in a step."""
-    return float(aim + LIPSCHITZ * (RADIUS_MAX_M + STEP_M))
-
-
 def nearest_key(distances: Mapping) -> Optional[tuple]:
     """The key of the smallest distance in a distances dict (`Trial.distances`, `Chain.distances`), or None."""
     return min(distances, key=distances.get) if distances else None
@@ -227,184 +156,6 @@ def nearest_key(distances: Mapping) -> Optional[tuple]:
 def overlap_parts(distances: Mapping, role: str) -> List[str]:
     """The parts that overlap something (distance below 0) at one pose: what the preview paints red."""
     return [part for key, distance in distances.items() if key[0] == role and distance < 0.0 for part in key[1:]]
-
-
-def _best_step(d, slopes, free, radius: float, aim: float, low: float, counted=None,
-               floor: Optional[float] = None) -> Tuple[np.ndarray, float]:
-    """The LP of one step: the move within `radius` (per unknown) that raises the linearised minimum most.
-
-    Over x = (delta+, delta-, t), delta = delta+ - delta-: minimise -t + MOVE_COST |delta|_1 subject to the rows
-    t - g_i . delta <= d_i of the counted pairs and t <= aim. The small cost of moving keeps a direction no pair cares
-    about at 0. With `floor`, every pair also keeps d_k + g_k . delta >= min(d_k, floor + FLOOR_MARGIN_M): one at or
-    under that may not come closer.
-
-    Args:
-        counted: (N,) bool, the pairs the minimum is over; None: all.
-
-    Returns:
-        tuple: (delta (3,), the predicted gain t - low); (0, 0) if the LP fails.
-    """
-    counted = np.ones(len(d), dtype=bool) if counted is None else np.asarray(counted, dtype=bool)
-    reach = [(0.0, radius if open_ else 0.0) for open_ in free]
-    rows, limits = [np.hstack([-slopes[counted], slopes[counted], np.ones((int(counted.sum()), 1))])], [d[counted]]
-    if floor is not None:
-        rows.append(np.hstack([-slopes, slopes, np.zeros((len(d), 1))]))
-        limits.append(d - np.minimum(d, floor + FLOOR_MARGIN_M))
-    solved = linprog(c=[MOVE_COST] * 6 + [-1.0], A_ub=np.vstack(rows), b_ub=np.concatenate(limits),
-                     bounds=reach + reach + [(None, aim)], method="highs")
-    if not solved.success:
-        return np.zeros(3), 0.0
-    delta, top = np.asarray(solved.x[:3]) - np.asarray(solved.x[3:6]), float(solved.x[6])
-    if top >= aim - 1e-12:
-        # ? Capped: any step reaching `aim` is optimal; keep the shortest one along it. Rows that the step brings
-        #   closer reach `aim` anyway (t <= d_i + c_i at s = 1); each other row needs s >= its share. The floor rows
-        #   hold at s = 0 and s = 1, so at every s between.
-        change = slopes @ delta
-        shares = [(aim - di) / ci for di, ci in zip(d[counted], change[counted]) if ci > 0.0]
-        delta = delta * min(1.0, max([0.0, *shares]))
-    return delta, top - low
-
-
-def raise_clearance(evaluate: Callable[[np.ndarray], Trial], *, need: float, aim: float, band: float,
-                    max_steps: int = 25, stop: Callable[[], bool] = lambda: False,
-                    on_step: Optional[Callable[[int, np.ndarray, Trial], None]] = None,
-                    counts: Optional[Callable[[Tuple[str, str, str]], bool]] = None, floor: Optional[float] = None,
-                    start=None) -> Outcome:
-    """Move `u` until every pair is at least `need` apart, by raising the smallest distance.
-
-    One iteration: the gradient of every pair listed at `u` or at a probe, by forward differences of `STEP_M`
-    (backward where the forward probe is refused; a direction refused both ways stays fixed), kept while `u` does
-    not change. Then the LP of `_best_step`,
-
-        maximise t - MOVE_COST |delta|_1  subject to  d_i + g_i . delta >= t  (every pair),  t <= aim,
-                 |delta_j| <= radius
-
-    and the trial `u + delta`, kept if its smallest distance rose by at least `ACCEPT_RATIO` of the predicted gain.
-    The radius (from `RADIUS_M`, at most `RADIUS_MAX_M`) doubles after a good step (ratio above 0.75) and halves after
-    a poor or refused one. Any evaluated point that is allowed and clear ends the search at once, a probe included.
-    The bounds on the base are `evaluate`'s: a trial beyond them is refused ("bound") like any other.
-
-    The room pass (ResolveCollision, after a clear) asks two things more. `counts` keeps the pairs the minimum is
-    over (Cindy's body against the world), and every listed pair must stay at least `floor` apart: rows of the LP
-    (`_best_step`), and a trial under it is refused ("floor"). A probe under it still gives slopes, but never ends
-    the search. Each kept step raises the counted minimum and keeps the floor, so the end is never worse than `start`.
-
-    It stops without clearing when the predicted gain is below max(`SLOPE_TOL` * radius, the noise floor), or when
-    the radius shrinks below `RADIUS_MIN_M`. Then: "refused" if a direction or the last trial was refused (with that
-    reason); else the same LP again at `RADIUS_MAX_M` (same gradients, no evaluation): if no move that far raises the
-    linearised minimum by more than max(`SLOPE_TOL` * `RADIUS_MAX_M`, noise), "optimum" -- a value bound: the model
-    has no better point within reach, as at a first-order stationary point of D. Otherwise the model promised more
-    than the distances gave, "stalled" (a kink where the nearest pair switches, or noise).
-
-    Args:
-        evaluate: u -> `Trial`. It must depend on u alone: it is called at probes and trials in any order. With a
-            method ``many`` (a list of u -> their trials, `ChainProbe.many`), the forward probes are asked for at once.
-        need: The clearance to reach, metres.
-        aim: The clearance a step aims for, metres (above `need`, so that a step lands inside, not on the edge).
-        band: `evaluate` lists no pair farther than this, metres (`band_for(aim)`); a pair not listed counts as
-            `band`.
-        max_steps: Accepted steps before "steps".
-        stop: Asked before each iteration; True ends with "stopped" (Esc).
-        on_step: Called after each accepted step with (steps, u, trial).
-        counts: (role, part, part) -> True for a pair the minimum is over; None: every pair.
-        floor: Every listed pair keeps at least this, metres; None: no floor.
-        start: Where `u` starts, (3,) metres; None: 0, the seed.
-
-    Returns:
-        Outcome: How it ended, at the best allowed `u` (each accepted step raises the minimum).
-    """
-    step, radius = STEP_M, RADIUS_M
-    calls = [0]
-    many = getattr(evaluate, "many", None) or (lambda points: [evaluate(at) for at in points])
-
-    def counted(at):
-        calls[0] += 1
-        return evaluate(at)
-
-    def value(trial) -> float:
-        """The minimum the search raises: over the counted pairs; `band` when none is listed."""
-        return min((d for key, d in trial.distances.items() if counts is None or counts(key)), default=band)
-
-    def kept(trial) -> bool:
-        """Every listed pair at least `floor` apart."""
-        return floor is None or trial.lowest(band) >= floor
-
-    u = np.zeros(3) if start is None else np.asarray(start, dtype=float).copy()
-    here = counted(u)
-    if not here.allowed or not kept(here):
-        return Outcome("start", u, here, 0, here.why or "floor", here.detail)
-    low = value(here)
-    if low >= need:
-        return Outcome("clear", u, here, 0)
-    steps, model, refusal = 0, None, ("", "")
-
-    def ended():
-        """A stop without a clear point (see the docstring)."""
-        d, slopes, free, mask, probe_refusal = model
-        why, detail = probe_refusal if probe_refusal[0] else refusal
-        if why:
-            return Outcome("refused", u, here, steps, why, detail)
-        _delta, widest = _best_step(d, slopes, free, RADIUS_MAX_M, aim, low, mask, floor)
-        noise = NOISE_OVERLAP_M if low < -0.002 else NOISE_APART_M
-        return Outcome("optimum" if widest < max(SLOPE_TOL * RADIUS_MAX_M, noise) else "stalled", u, here, steps)
-
-    while True:
-        if stop():
-            return Outcome("stopped", u, here, steps)
-        if calls[0] >= MAX_EVALUATIONS:
-            return Outcome("evaluations", u, here, steps)
-        if model is None:
-            # * Gradients by forward differences; backward where forward is refused; fixed where both are.
-            free, probes, probe_refusal = np.ones(3, dtype=bool), [], ("", "")
-            ahead = many([u + step * axis for axis in np.eye(3)])
-            calls[0] += 3
-            for j in range(3):
-                for sign in (1.0, -1.0):
-                    at = u.copy()
-                    at[j] += sign * step
-                    probe = ahead[j] if sign > 0.0 else counted(at)
-                    if probe.allowed:
-                        if value(probe) >= need and kept(probe):
-                            return Outcome("clear", at, probe, steps + 1)
-                        probes.append((j, sign, probe))
-                        break
-                    if sign < 0.0:
-                        probe_refusal = (probe.why, probe.detail)  # ? refused both ways: this direction is fixed
-                else:
-                    free[j] = False
-            keys = sorted(set(here.distances).union(*(probe.distances for _, _, probe in probes)))
-            d = np.array([here.distances.get(key, band) for key in keys])
-            slopes = np.zeros((len(keys), 3))
-            for j, sign, probe in probes:
-                slopes[:, j] = [sign * (probe.distances.get(key, band) - here.distances.get(key, band)) / step
-                                for key in keys]
-            mask = np.array([counts is None or bool(counts(key)) for key in keys], dtype=bool)
-            model = (d, slopes, free, mask, probe_refusal)
-        d, slopes, free, mask, _probe_refusal = model
-        delta, gain = _best_step(d, slopes, free, radius, aim, low, mask, floor)
-        noise = NOISE_OVERLAP_M if low < -0.002 else NOISE_APART_M  # ? EPA only once the hulls' cores overlap
-        if gain < max(SLOPE_TOL * radius, noise):
-            return ended()
-        trial = counted(u + delta)
-        if trial.allowed and kept(trial):
-            if value(trial) >= need:
-                return Outcome("clear", u + delta, trial, steps + 1)
-            ratio = (value(trial) - low) / gain
-        else:
-            ratio, refusal = -np.inf, (trial.why, trial.detail) if not trial.allowed else ("floor", "")
-        if ratio > ACCEPT_RATIO:
-            u, here, low = u + delta, trial, value(trial)
-            steps, model, refusal = steps + 1, None, ("", "")
-            if on_step is not None:
-                on_step(steps, u, here)
-            if steps >= max_steps:
-                return Outcome("steps", u, here, steps)
-            if ratio > 0.75:
-                radius = min(2.0 * radius, RADIUS_MAX_M)
-        if ratio < 0.25:
-            radius *= 0.5
-            if radius < RADIUS_MIN_M:
-                return ended()
 
 
 # --- --- --- --- --- THE BRANCH --- --- --- --- ---
@@ -567,10 +318,6 @@ class BaseGroups:
         """
         ga, gb = self.group(a), self.group(b)
         return "arm" in (ga, gb) or ga != gb
-
-    def body_world(self, a: str, b: str) -> bool:
-        """True for the body against the world: the pairs the room pass pushes apart (BASE_NUDGE_BODY_ROOM_M)."""
-        return {self.group(a), self.group(b)} == {"body", "world"}
 
 
 def base_groups(robot_id: str, model, arms: Sequence[Sequence[str]], state) -> BaseGroups:
@@ -854,7 +601,7 @@ class FollowedPoses:
 
 
 class ChainProbe:
-    """`evaluate` for `raise_clearance`: one chain's three poses at a nudged base.
+    """One chain's three poses at a nudged base.
 
     Each pose's joints come from Newton's method (`follow_arm`), always started from the chain's joints at the seed
     base, so a trial depends on `u` alone. Each pose's distances come from its own scene (`process_planning.PoseWorld`):
@@ -942,6 +689,43 @@ class ChainProbe:
         return [trial or Trial(True, distances=found[i], data=FollowedPoses(self._movements, self._chain, frames[i],
                                                                             joints[i]))
                 for i, trial in enumerate(trials)]
+
+    def limits(self, frames, need: float, home: Callable) -> List[Optional[Dict[tuple, float]]]:
+        """What is left at each base until the chain fails there: `base_tolerance.raise_margin`'s `measure`.
+
+        The limits `base_tolerance.certify` finds by trying: every listed pair down to `need`, the arms at home down to
+        contact, and what ends an arm's branch: the elbow straight (or folded) and wrist 2 near its singular pose
+        (`SINGULAR_SIN`), and the joint limits. Not among them: the shoulder's singular pose.
+
+        Args:
+            frames: Base frames (4, 4), mm, in the seed's plane.
+            need: The clearance every pair keeps, metres.
+            home: `process_planning.home_distances`.
+
+        Returns:
+            list: Per base {(role, part, part) or (role, joint, what): room, metres or radians (the elbow: in its
+            cosine, which the arm's reach follows evenly)}, below 0 where it fails; None where the base is refused.
+        """
+        trials = self.many([nudge_of(self.seed_mm, frame, self.centre_mm, self.rho_m) for frame in frames])
+        found: List[Optional[Dict[tuple, float]]] = []
+        for trial, frame in zip(trials, frames):
+            if not trial.allowed:
+                found.append(None)
+                continue
+            rooms = {key: distance - need for key, distance in trial.distances.items()}
+            rooms.update({("home", *pair): distance for pair, distance in home(frame).items()})
+            for role, joints in trial.data.joints.items():
+                for side, names in self._names.items():
+                    values = [joints[name] for name in names]
+                    rooms[(role, names[2], "straight or folded")] = float(
+                        np.sqrt(1.0 - SINGULAR_SIN ** 2) - abs(np.cos(values[2])))
+                    rooms[(role, names[4], "singular")] = float(
+                        np.arcsin(min(1.0, abs(np.sin(values[4])))) - np.arcsin(SINGULAR_SIN))
+                    for name, value, low, high in zip(names, values, *self._limits[side]):
+                        rooms[(role, name, "lower limit")] = value - low
+                        rooms[(role, name, "upper limit")] = high - value
+            found.append(rooms)
+        return found
 
     def _refused(self, u, frame) -> Optional[Trial]:
         """Why a base is refused before any IK (the bounds, the ground, the arms at home), or None."""

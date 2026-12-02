@@ -180,18 +180,26 @@ def home_check(process: Process, store: dict, bar: str, log=print):
         callable: base frame (4, 4), translation in mm -> None where she overlaps something, else NaN (not measured);
         always NaN when the process has no home joints.
     """
+    distances = home_distances(process, store, bar, 0.0, log=log)
+
+    def check(frame_mm) -> Optional[float]:
+        return None if any(distance < 0.0 for distance in distances(frame_mm).values()) else float("nan")
+
+    return check
+
+
+def home_distances(process: Process, store: dict, bar: str, margin: float, log=print):
+    """`home_check`'s pose and world, measured: how far she is from everything there, up to `margin` metres.
+
+    Returns:
+        callable: base frame (4, 4), translation in mm -> {(part, part): signed distance, metres}; empty when the
+        process has no home joints.
+    """
     robot_id = process.actions[f"{short(bar)}_J"].robot
     home_movement = movement(process, bar, "R", "R_home")
     home = dict(home_movement.target.joints.get(robot_id) or {})
     world = PoseWorld(store, process.scene_at(home_movement), robot_id, log=log)
-
-    def check(frame_mm) -> Optional[float]:
-        if not home:
-            return float("nan")
-        distances = world.distances(frame_mm, home, 0.0)
-        return None if any(distance < 0.0 for distance in distances.values()) else float("nan")
-
-    return check
+    return lambda frame_mm: world.distances(frame_mm, home, margin) if home else {}
 
 
 # --- --- --- --- --- SUPPORT ROBOTS: HOLD AND RELEASE --- --- --- --- ---

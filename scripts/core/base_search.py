@@ -51,6 +51,40 @@ DRIVE_STEP_MM = 100.0
 HEADING_GAP = np.radians(20.0)
 
 
+class BestBase:
+    """Which of the bases that work is taken, and when the search may stop: the first that holds enough, or the best after
+    a few more.
+
+    Attributes:
+        best: (index, sigmas, what was given with it) of the best base so far; None when none works.
+        count: How many bases worked.
+        more: How many bases are tried after the first that works but holds too little.
+    """
+
+    def __init__(self, enough: float, more: int):
+        self._enough, self.more = float(enough), int(more)
+        self._first = None
+        self.best, self.count = None, 0
+
+    def add(self, index: int, sigmas: Optional[float], found) -> bool:
+        """A base that works, with its certified margin (None: not measured). True when the search may stop.
+
+        One that was not measured is taken only when no other worked: then there is nothing to compare, and the search
+        stops as it does without a certification.
+        """
+        self.count += 1
+        if sigmas is None and self.best is not None:
+            return False
+        if self.best is None or sigmas > self.best[1]:
+            self.best = (index, sigmas, found)
+        self._first = index if self._first is None else self._first
+        return sigmas is None or sigmas >= self._enough
+
+    def given_up(self, index: int) -> bool:
+        """Is the base at `index` one too many after the first that worked?"""
+        return self._first is not None and index > self._first + self.more
+
+
 class HomeCheck:
     """The robot at a base with its arms at home: does it collide with the scene, and how near is it?
 

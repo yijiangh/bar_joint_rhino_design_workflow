@@ -469,7 +469,7 @@ three TCP points per side. Then run AssemblyTool mode twice, once per side.
   replaces IncludeSelf / IncludeEnv, which only ever acted as one switch.) Off, nothing below is refused: the solve
   only has to reach the targets (tamp's solver, no checks).
 - **One clearance rule.** Every pair the base can change keeps `config.BASE_NUDGE_CLEARANCE_M` (1.0 mm as PyBullet
-  measures it, about 3 mm true): the solve, ResolveCollision, post-optimise and CheckIK's tolerance all ask the same.
+  measures it, about 3 mm true): the solve, ResolveCollision and CheckIK's tolerance all ask the same.
   Wrist 1 against the tool on its own arm is one of those pairs, and is also checked on its own
   (`config.OWN_TOOL_MIN_GAP_M`, `process_planning.own_tool_gaps`): the pose is free of contact, but the lab monitor
   solves it again at the robot's live base and found contact there (B35, 19 Nov 2026: 0.36 mm at the design base,
@@ -479,7 +479,7 @@ three TCP points per side. Then run AssemblyTool mode twice, once per side.
   `config.HUSKY_DUAL_ARM_HOME_CONF_12`, the same 12 values the execution monitor uses) in the R_home scene, with the
   core's check -- the pose and the world the monitor plans the way home in, other robots included. A base where that
   overlaps is skipped: `base frame (seed) skipped: with the arms at home the robot would hit something there.`
-  ResolveCollision, post-optimise and CheckIK's tolerance use the same check for every base they try. (The Optimised
+  ResolveCollision and CheckIK's tolerance use the same check for every base they try. (The Optimised
   base search still ranks its proposals with its own home clearance, `docs/base_search.md`.)
 - **The solve at each base looks at every IK branch** (`_solve_chain_ranked`; collisions on, ssik backend; also in
   RSIKKeyframeAll). tamp's own solve committed to the first collision-free approach pair nearest home and let
@@ -492,9 +492,11 @@ three TCP points per side. Then run AssemblyTool mode twice, once per side.
   3. the chain with the largest smallest distance first, followed by Newton's method from ssik's joints onto the
      targets (`base_nudge.ChainProbe`, so the saved joints are exact in PyBullet): it must stay on its branch and keep
      every pair 1 mm apart, else the next chain, up to 6;
-  4. when no chain keeps 1 mm but one holds between 0 and 1 mm, the clearest of those gets ResolveCollision's
-     clearance pass from this base (below): the base moves, within 150 mm / 10°, on the ground, home clear, until it
-     keeps 1 mm. The solve then returns that moved base;
+  4. the base then moves for that chain, out of an overlap of up to `config.BASE_NUDGE_FROM_OVERLAP_M` (30 mm) when no
+     chain is clear, and on to where the drive may miss it by more (up to an estimated 3.5 sigma,
+     `BASE_NUDGE_MARGIN_SIGMA`): within 150 mm / 10°, on the ground, home clear, with a straight way out. A base not
+     clear after 3 tries (`BASE_NUDGE_CLEAR_WITHIN`) is given up. The solve returns the moved base. With
+     `BaseSearch = Single` your base is not moved;
   5. kept only when wrist 1 keeps its gap (`_own_tool_check`) and **compas_fab's full collision check** passes on the
      three poses (`base_nudge.full_check`, tamp's own check, about 0.6 s): the one check of the saved joints with the
      planner's own collision check, so a pose the core and compas_fab would judge differently is never kept.
@@ -515,11 +517,13 @@ three TCP points per side. Then run AssemblyTool mode twice, once per side.
   (plan check B15). SaveBaseAndExit keeps the picked base, as it says.
 - **Every solved base is certified** (RSIKKeyframe and RSIKKeyframeAll, collisions on, always): how far the drive may
   miss the spot before an arm pose fails, with CheckIK's measurement (`ik_check.chain_tolerance`, see CheckIK step 7
-  for what it checks). A few seconds per bar, after the post-optimise, so it is the base that is shown or saved. The
+  for what it checks). A few seconds per base, after the solve has moved it. The
   command line says the margin in sigmas and what fails first, with `WARNING` under `config.BASE_TOLERANCE_WARN_SIGMA`
   (2 sigma). RSIKKeyframe also puts it in the preview's prompt, again after Optimize and after ResolveCollision.
-  RSIKKeyframeAll's popup lists the bars under 2 sigma, smallest first; the JSON log has it as `margin`. It only
-  tells: a base with a small margin is still offered and saved.
+  RSIKKeyframeAll's popup lists the bars under 2 sigma, smallest first; the JSON log has it as `margin`. **A base under 2
+  sigma does not end the search**: it is remembered, up to `config.IK_BASE_SEARCH_WEAK_TRIES` (5) more bases are tried, and
+  the best one is taken (`taking the best of the 3 bases that work: optimised 4, 1.5 sigma`). So a bar that solved before
+  still solves. With `BaseSearch = Single` there is one base, and the margin only tells.
 - **When the chain fails: InspectCandidates.** (ssik and Collisions on.) After the base search gives up, the prompt
   offers `InspectCandidates / RetrySameBase / RetryNewBase / GiveUp`. InspectCandidates shows the ranked solve's own
   table (`base_nudge.chain_table`): every chain of IK branches (one per approach pair, up to 64), clearest first, so
@@ -539,43 +543,31 @@ three TCP points per side. Then run AssemblyTool mode twice, once per side.
 - **ResolveCollision** (in that list) moves the base a little for the chain on screen until it is clear
   (`core.base_nudge`): x, y and a turn about the ground normal, up to `config.BASE_NUDGE_MAX_MM` (150 mm) and
   `BASE_NUDGE_MAX_DEG` (10°) from your base, until every pair the base can change keeps 1 mm. The robot must stay on
-  the walkable ground with its arms at home clear (the home check above). Each step (about 0.5–1 s) prints
-  `step 3/25: 0.4 mm deep (left_ur_arm_forearm_link <-> bars/B12, approach (M1)); base 12 mm, 0.6 deg from yours` and
-  redraws the pose that holds the smallest distance. Esc stops it after the step in progress.
-  - Room for the body: once clear, it moves on to give Cindy's body (base link, bulkhead, wheels, the arm mounts)
-    `config.BASE_NUDGE_BODY_ROOM_M` (50 mm) from everything around it: bars, joints, obstacles, other robots, her
-    tools and the carried bar. A preference, not a rule: every pair still keeps its 1 mm, the limits above hold, and
-    where 50 mm cannot be had it keeps the most it found and says what held it back, e.g. `room after 4 steps: the
-    body's nearest gap is 31 mm (base_link <-> bars/B9, assembled (M2)), short of 50: left_ur_arm_forearm_link <->
-    bars/B12 (approach (M1)) is down to 1.4 mm apart, near the 1.0 mm every pair keeps.` Each step prints
-    `room step 2/25: body 38 mm (wants 50; base_link <-> bars/B9, assembled (M2)); base 42 mm, 1.2 deg from yours`.
-    Esc keeps the base reached so far. It does not run when the chain is already clear at your base (your base
-    stays); 0 turns it off.
+  the walkable ground with its arms at home clear (the home check above), and keeps a straight way out where your base
+  has one. Each step (about 1 s) prints `step 2: about 2.1 sigma (base_link <-> right_ur_arm_wrist_2_link, retreat (M3));
+  base moved 31 mm (0 left, 31 back), turned 0.2 deg left`, or `step 1: not clear yet, 4.2 mm short at the worst (...)`,
+  and redraws the pose that sets it. Esc stops it after the step in progress.
+  - It is the solve's own move of the base, for the chain you picked and without its early give-up: one search from the
+    overlap to a base the drive may miss, up to an estimated `config.BASE_NUDGE_MARGIN_SIGMA` (3.5 sigma; one sigma is
+    `BASE_TOLERANCE_SIGMA`: 10 mm forward, 10 mm sideways, 1.5°). Where 3.5 cannot be had it keeps the most it found.
+    Esc keeps the base reached so far. The estimate only steers: the margin in the preview's prompt is certified. It
+    does not run when the chain is already clear at your base (your base stays).
   - Cleared: the poses are the ones the search followed at the new base (Newton's method from the chain's joints,
     no second solve), kept after the wrist 1 check and compas_fab's full check. The usual preview opens, with the
-    prompt `IK preview at the resolved base: moved 42 mm (40 left, 12 forward), turned 0.9 deg left from yours; body
-    50+ mm from everything. Accept saves this base and the keyframes`, a light green marker at the new base, and
+    prompt `IK preview at the resolved base: moved 42 mm (40 left, 12 forward), turned 0.9 deg left from yours;
+    margin 2.6 sigma. Accept saves this base and the keyframes`, a light green marker at the new base, and
     `BackToCandidates` in place of RetrySameBase (Esc does the same).
-  - Not cleared: one message box says why (no further gain, the bound, off the ground, the arms at home would hit
-    something, the branch would flip or reach a singular pose, the step limit `BASE_NUDGE_MAX_STEPS`, or a final
-    check failing), with what is left, and you are back on the same chain at your base.
+  - Not cleared: one message box says what is left (or why the base cannot be moved from here: arms at home hitting
+    something, off the ground, an arm that cannot be followed; or which final check fails), and you are back on the same
+    chain at your base.
   - Nothing is written before Accept. After GiveUp your own base is still the one saved on the bar.
   - The math (raising the smallest distance by linear programs, following an IK branch): `docs/note.md` §37.
-- **PostOptimize** (collision-options toggle, Off by default, `config.IK_POST_OPTIMIZE`; remembered for the session,
-  the same answer in RSIKKeyframeAll): ResolveCollision's two passes run on the chain that solved, from the base
-  where it solved. The chain keeps 1 mm already (the solve's rule), so in effect it is the room pass: the body to
-  50 mm of room, within 150 mm / 10°. The preview (or, in the batch, the saved keyframes) is then at the moved base,
-  printed as `post-optimise: base moved 42 mm (40 left, 12 forward), turned 0.9 deg left from where the chain
-  solved.` Esc stops a pass and keeps the base reached so far. The poses are the passes' own (Newton's method at the
-  final base, the core's distances, the wrist 1 check and compas_fab's full check): no second chain solve. Where
-  nothing moved, the solved chain stays as it is.
-- **Optimize** (on the preview after a successful solve, next to Accept; collisions on, ssik): the same post-optimise
-  as PostOptimize, on demand, from the chain on screen; it first ranks every chain at that base and switches to a
-  clearer branch when one keeps `config.IK_BRANCH_MIN_GAIN_M` (0.5 mm) more. The preview opens again on the result,
-  with the prompt `IK preview, optimized: moved 42 mm (40 left, 12 forward), turned 0.9 deg left from where the chain
-  solved. Accept saves this base and the keyframes`; Accept, Retry and GiveUp work as before, and Optimize can be
-  pressed again (its limits count from the base on screen). When nothing better passes the checks the line `Optimize
-  found nothing better` is printed and the chain on screen stays.
+- **Optimize** (on the preview after a successful solve, next to Accept; collisions on, ssik): solves again at the base on
+  screen, every IK branch, and moves the base (also with `BaseSearch = Single`, where the solve does not). The preview
+  opens again on the result when its certified margin is larger, with the prompt `IK preview, optimized: moved 42 mm (40
+  left, 12 forward), turned 0.9 deg left from where the chain solved. Accept saves this base and the keyframes`; Accept,
+  Retry and GiveUp work as before, and Optimize can be pressed again (its limits count from the base on screen).
+  Otherwise the line `Optimize found nothing better` is printed and the chain on screen stays.
 - **A rejected pick points at the joints, not the bar.** The bar must carry exactly two tool-bearing joints (male or ground) and be in the bar registry. If it does not, the offending **joint blocks** are painted `COLOR_FAILED` pink and named on the command line — you already know which bar you just clicked; what you cannot see is which of its joint blocks the count is complaining about. A bar with no tool-bearing joint at all is marked itself, there being nothing else to point at. The count is of *blocks*, so a duplicated block instance makes a visibly-two-joint bar report three; that case is called out by name, since it is otherwise baffling. The mark clears on the next pick and on exit, and restores whatever colour the block carried before — it never eats a sequence colour or a broken-link mark.
 - **Base guide lines.** Right after the bar pick, five lines are drawn on the bar's walkable ground and stay up through the whole base pick: the line joining the two grabbed-joint centres **projected onto the ground** (teal), three copies offset *against* the assembly direction by 375 / 500 / 625 mm (`config.BASE_GUIDE_OFFSETS_MM`, light teal, each labelled with a text dot), and the **extension line** through their midpoints (yellow) — the line an auto-placed base sits on. So you can read a standoff straight off the canvas before committing. See `docs/coordinate_conventions.md` §7. The guides are real document objects on purpose — object snaps only see document objects, and the point of the guides is to snap the base pick onto them; they are baked in one pass through RhinoCommon with the redraw suspended (`rhino_helpers.preview_attributes`), so they appear at once instead of after a redraw per object. A post whose two joint centres project to one ground point gets a point instead of a zero-length line.
 - **Arm reach ghost.** The translucent robot that tracks the cursor now carries two translucent spheres of `config.ARM_REACH_RADIUS_MM` (850 mm, the UR5e's nominal reach) centred on each arm's mount link, so you can see what the arms can actually touch from a candidate base. Approximate — the real reachability test is still the IK solve. Display-conduit only; nothing is baked.
@@ -594,7 +586,7 @@ three TCP points per side. Then run AssemblyTool mode twice, once per side.
 - **Which side of the bar.** The side comes from the bar's anchor insertion axes. When those say nothing (both anchors insert vertically, or they cancel) the document is asked, in this order: the tool sides you hand-picked in RSJointEdit (swapped tools mean the robot stands on the other side), then the base saved on the bar (a Flip of an earlier run, or a base picked there in RSIKKeyframe; this is the same rule RSIKKeyframe applies on entry, so a flip now sticks across runs), else the more open side of the bar. The summary names every bar whose side came from one of these.
 - **Walk-through of the undecided bars.** Bars with nothing to go by are then visited one by one, before the Continue / Flip prompt: each is selected and the viewport zooms onto it, its base is marked in red (dot + heading line) and the other side in grey, and the command line asks **Keep / Flip / KeepRest** (Enter = Keep). Esc stops the walk-through; the bars not reached stay "undecided" in the prompt and the summary. The viewport is put back afterwards.
 - **FlipAll / FlipOne** at the off-ramp prompt move bases to the other side of their bar (FlipOne asks for the bar: click its centre line or tube; only bars with a placed base are pickable). The saved base frame and the L/R tool sides follow the flip; a flip also clears any hand-picked tool side, since it is you re-deciding the approach.
-- **BaseSearch** at the collision-options prompt (one answer for the whole batch, remembered for the session; RSIKKeyframe asks the same question and does the same with it) decides at which bases the arms are tried. **Optimised** (the default, `config.IK_BASE_SEARCH`): up to `IK_BASE_SEARCH_MAX_PROPOSALS` (20) bases from the base search ([base_search.md](base_search.md)), the first one optimised from the placed base; the arms are not tried at the placed base itself. **Single**: only the placed base, as it is: it is not moved, not by PostOptimize either. This is how you keep your own base. **Random**: the placed base, then up to `IK_BASE_SAMPLE_MAX_ITER` random bases within `IK_BASE_SAMPLE_RADIUS`, same heading. At each base the IK branch with the most clearance is taken; when it overlaps by up to 10 mm (`BASE_NUDGE_FROM_OVERLAP_M`), the base is moved to clear it, as ResolveCollision does (not with Single). Every base must have a straight way out: Cindy, arms at home, drives `IK_BASE_SEARCH_DRIVE_MM` (1000 mm) backward or forward without hitting anything; a base without one is skipped (with Single: a warning). The summary lists every bar solved at a base other than the placed one.
+- **BaseSearch** at the collision-options prompt (one answer for the whole batch, remembered for the session; RSIKKeyframe asks the same question and does the same with it) decides at which bases the arms are tried. **Optimised** (the default, `config.IK_BASE_SEARCH`): up to `IK_BASE_SEARCH_MAX_PROPOSALS` (20) bases from the base search ([base_search.md](base_search.md)), the first one optimised from the placed base; the arms are not tried at the placed base itself. **Single**: only the placed base, as it is: it is not moved. This is how you keep your own base. **Random**: the placed base, then up to `IK_BASE_SAMPLE_MAX_ITER` random bases within `IK_BASE_SAMPLE_RADIUS`, same heading. At each base the IK branch with the most clearance is taken; the base is then moved for it, out of an overlap of up to 30 mm (`BASE_NUDGE_FROM_OVERLAP_M`) and on to where the drive may miss it by more, as ResolveCollision does (not with Single). A base that is still not clear after 3 tries, or holds less than 2 sigma when certified, does not end the search. Every base must have a straight way out: Cindy, arms at home, drives `IK_BASE_SEARCH_DRIVE_MM` (1000 mm) backward or forward without hitting anything; a base without one is skipped (with Single: a warning). The summary lists every bar solved at a base other than the placed one.
 - **Support holds** are solved again after the bars, for every hold whose grasp and base are saved. The saved base is tried first, as it is. When it fails, BaseSearch looks around it ([base_search.md](base_search.md) §6); with **Single** it does not, so a base you placed by hand never moves. A hold must also be clear of Cindy at every pose she has while it lasts. When no base works, the hold's old arm poses are removed (grasp and base picks stay), the summary names the bar and the reason, and the hold counts as unsolved. Before, the old pose stayed and was exported. If the gripper itself collides at the grasp, no base can help and the summary says to pick another grasp. Esc or an error keeps the old pose.
 - Bars whose side is still the open-ground guess after the walk-through are flagged **"Side undecided — verify the side"** in the summary popup; bars whose base could not reach its guide line because the ground ran out before the standoff are listed separately. The per-bar diagnosis is printed to the command line.
 - The two preview layers (base guides, base frames) are still cleared on **every** exit path: solved, ESC at any prompt, SaveAndExit, or an exception, so leftovers of an aborted single-bar run never survive a batch. The saved base frames on the bars are untouched.

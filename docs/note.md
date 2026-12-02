@@ -39,7 +39,7 @@ topic, ordered basic → advanced inside each group.
 | 15 | base placement: heading, guide lines, arm L/R |
 | 21 | reading the IK failure log |
 | 36 | "1.0 mm as PyBullet measures it" — wrist 1 against its own tool *(convention on real PyBullet)* |
-| 37 | ResolveCollision: signed distance, raising the smallest one by linear programs, following an IK branch *(real SciPy / PyBullet, repo rules)* |
+| 37 | Moving the base: signed distance, slopes in sigmas, linear programs, following an IK branch *(real SciPy / PyBullet, repo rules)* |
 | ⚠ | LM distance naming (merge leftover) |
 
 **Rhino & Grasshopper**
@@ -2844,22 +2844,22 @@ Home itself is the fixed `config.HUSKY_DUAL_ARM_HOME_CONF_12`, never solved.
 
 ---
 
-## 37. ResolveCollision — signed distance, raising the smallest one, following an IK branch
+## 37. Moving the base — signed distance, slopes in sigmas, linear programs, following an IK branch
 
 > ⚠️ **Repo convention** on **real libraries**: `scipy.optimize.linprog` (a linear-program solver) and PyBullet's
-> `getClosestPoints` / `calculateJacobian` are real APIs. The goal (every pair the base can change at least
-> `config.BASE_NUDGE_CLEARANCE_M` apart), the step rules and the branch tests are this repo's
-> (`scripts/core/base_nudge.py`).
+> `getClosestPoints` / `calculateJacobian` are real APIs. The goal (how far the drive may miss the base), the step rules
+> and the branch tests are this repo's (`core.base_tolerance.raise_margin`, `core.base_nudge`).
 
 ### What it is
 
-RSIKKeyframe > InspectCandidates > ResolveCollision (`docs/rhino_toolbar_entrypoints.md`): one IK branch of a bar's
-keyframe chain collides at your base; the base is moved a little (x, y and a turn: three numbers, `u`) until that
-branch is clear on all three keyframes. tamp's chain solver then has the last word at the new base.
+The best IK branch of a bar's keyframe chain overlaps a little at a base, or is clear there with nothing to spare. The
+base is moved a little (x, y and a turn) until it is clear on all three keyframes, and on to where the drive may miss it
+by more. It is one search, always on: in the solve at every base (RSIKKeyframe, RSIKKeyframeAll; not with `BaseSearch =
+Single`), in ResolveCollision for a chain the user picks, and in Optimize (`rs_ik_keyframe._move_base`).
 
 ### Signed distance
 
-A collision check says "touching or not". To know which way is out, the nudge needs *how deep*. The core's
+A collision check says "touching or not". To know which way is out, the search needs *how deep*. The core's
 `SearchCheck.distances(values, signed=True)` gives PyBullet's distance between two shapes, and below 0 when they
 overlap: minus the penetration depth (PyBullet: GJK when apart, EPA when overlapping).
 
@@ -2870,50 +2870,38 @@ overlap: minus the penetration depth (PyBullet: GJK when apart, EPA when overlap
 | 5 mm into each other | 0.0 | −0.007 |
 
 The padding shifts every value by the same 2 mm, so the signed distance runs through contact without a jump: what a
-gradient needs.
+slope needs.
 
-### Raising the smallest distance (a linear program per step)
+### From an overlap to a margin
 
-The goal is a smallest distance D(u) ≥ 1 mm over every pair. Summing squared shortfalls from an aim above it (least
-squares, the first plan) is the wrong tool here: with three pairs pushing from the left of a corridor and one from the
-right, it settles where the lone pair is short, though the middle is clear for all (`tests/test_base_nudge.py`, the
-corridor test: 10.25 mm, leaving the lone pair 5.75 of the 10 mm it needs). So each step
-asks instead: *which small move raises the smallest distance most?*
+What counts is not how far a limit is but how fast it comes closer: B36 (2 Dec 2026) had 9.9 mm of clearance and held 0.8
+sigma, B25 had 1.4 mm and it was gone after 1 mm of driving error.
 
-1. Each pair's distance and its slope in x, y and turn (finite differences: three extra trial bases, 2 mm away).
-2. The linear program, with `scipy.optimize.linprog`:
+1. Every limit i has some room h_i left: each pair's distance above 1 mm, the arms at home above contact, each elbow
+   until it is straight, wrist 2 until it is singular, each joint limit (`ChainProbe.limits`). Below 0: it fails now.
+2. Its slope g_i, per sigma of the drive's error (10 mm forward, 10 mm sideways, 1.5° of turn), from three bases 0.1
+   sigma away. An error of k sigmas takes at most k |g_i|, so the base holds about k = min h_i / |g_i|. Below 0, k says
+   how far the way out of the overlap is. So one number covers both: -2 overlaps, 0 is just clear, 3 may be missed by 3
+   sigma.
+3. The linear program puts the base as deep inside its limits as it goes, measured in sigmas:
    ```python
-   # maximise t  subject to  d_i + g_i . delta >= t  for every pair i,  |delta| <= radius
-   linprog(c=[cost] * 6 + [-1.0], A_ub=rows, b_ub=d, bounds=..., method="highs")
+   # maximise k  subject to  h_i + g_i . delta >= k |g_i|  for every limit i,  k <= 3.5,  |delta| <= radius
    ```
-   `t` is the smallest distance the linear model predicts after the move `delta`.
-3. Try the move. Keep it if the smallest distance really rose by at least 10 % of the prediction; grow the trust
-   radius after a good step, halve it after a poor one (`base_nudge.raise_clearance`).
-4. Stop as soon as every pair has 1 mm; or when no move raises the minimum (a local optimum); or at a bound, off the
-   ground, with the arms at home hitting the scene, or when the branch would change.
+4. The step is kept if the same estimate, taken again at the new base, really rose by at least 10 % of what was promised;
+   the radius doubles after a good step and halves after a poor or refused one.
+5. It ends at 3.5 sigma (`config.BASE_NUDGE_MARGIN_SIGMA`) or where no step helps. In the solve a base that is not clear
+   after 3 tries is given up (`BASE_NUDGE_CLEAR_WITHIN`).
 
-### Room for the body (the same search with a floor)
+The minimum over the limits, not their sum: with a sum, three pairs on one side of a corridor outvote the one on the
+other, and that one stays too close.
 
-Once clear, the base moves on so that Cindy's body (the links no arm joint moves: base link, bulkhead, wheels, the
-arm mounts) gets `config.BASE_NUDGE_BODY_ROOM_M` (50 mm) from the world around it (`BaseGroups.body_world`). It is
-the same `raise_clearance`, started where the first pass cleared, with two changes to the linear program:
+The estimate only steers. The certification (`base_tolerance.certify`, which tries the bases) judges the base that is
+kept. The shoulder's singular pose is not among the limits, and slopes change along the way, so the two can differ.
 
-```python
-# maximise t  subject to  d_i + g_i . delta >= t            for the body's pairs i only,   t <= 51 mm
-#                         d_k + g_k . delta >= min(d_k, 1.5 mm)  for every pair k   (the floor, 1 mm, plus 0.5)
-```
-
-- The minimum is over the body's pairs only (`counts`): an arm pair stuck at 3 mm next to the bar it holds would
-  otherwise stop the body from getting any room.
-- Every pair keeps the 1 mm floor (`floor`). The program keeps it 0.5 mm above (`FLOOR_MARGIN_M`), so a step lands
-  inside and not on the edge, where the distances' curvature would take it under; a pair already under 1.5 mm may
-  not come closer. A trial under 1 mm is refused like a base off the ground.
-
-Every kept step raises the body's minimum and keeps the floor, so the result is never worse than the cleared base,
-however the pass ends (room reached, an optimum where an arm pair holds it back, a bound, Esc). Example:
-`tests/test_base_nudge.py::test_the_room_pass_stops_where_an_arm_pair_reaches_the_floor`, where each millimetre of
-room costs the forearm half a millimetre: the body gets 13 of its 50 mm and the forearm stops at 1.5 mm. Without the
-floor the body would get all 50 and the forearm would go into the bar.
+This replaced two passes: one that raised the smallest distance to 1 mm and stopped, and one that gave Cindy's body 50 mm
+of room and let the arms go down to 1 mm for it. At B43 the second took the margin from 1.8 to 0.3 sigma. On 33 bases that
+overlapped or were too close (the batches of 2 Dec 2026), the one search cleared 13, the two 14; the same 9 of them hold 2
+sigma.
 
 ### Following the IK branch
 
@@ -2924,11 +2912,10 @@ the same precision.) A move is refused when the elbow (q3) or wrist (q5) would f
 pose, the shoulder would flip (the sign of the arm Jacobian's determinant), or a joint would get 45° from the
 candidate's (`base_nudge.branch_change`).
 
-### One example
+### Two examples
 
-`tests/test_base_nudge.py::test_resolve_moves_the_base_off_a_crate_and_the_solver_takes_the_branch_there`: a crate
-3 mm into Cindy's left forearm at the assembled pose (46 mm at the retreat, where the arms pull back). The nudge
-moves the base until every pair keeps 1 mm, with the real home check, and tamp's chain solver (ssik) then solves at
-the new base on the same branch. Its room twin, `test_the_room_pass_moves_the_body_off_a_box_and_keeps_every_pair`:
-a box 20 mm behind the chassis, nothing overlapping; the room pass moves the base until the body keeps 50 mm, each
-step adding room and every pair keeping 1 mm, and the chain solver again solves there on the branch.
+`tests/test_base_nudge.py::test_resolve_moves_the_base_off_a_crate_and_its_poses_pass_the_full_check`: a crate 3 mm into
+Cindy's left forearm at the assembled pose (46 mm at the retreat, where the arms pull back). The base moves until every
+pair keeps 1 mm, with the real home check, and the poses pass compas_fab's full check there.
+`test_the_base_moves_off_a_box_and_its_certified_tolerance_grows`: a box 10 mm behind the chassis, nothing overlapping;
+the base moves away from it, and the certified tolerance, which the search does not use, grows.

@@ -1,7 +1,7 @@
 """Optional machine-readable log of the IK solves: one JSON line per bar solved (`config.IK_JSON_LOG`).
 
-For each bar: every base tried (position, heading, what came of it, the clearest chains of IK branches there), the chain
-that solved, and what the post-optimise changed. Written next to the session log, as ``<session log>_ik.jsonl``, when the
+For each bar: every base tried (position, heading, what came of it, the clearest chains of IK branches there, how far the
+solve moved it, its certified margin), and the chain handed back. Written next to the session log, as ``<session log>_ik.jsonl``, when the
 bar's solve ends. Prints nothing. Fields: ``docs/session_log.md``.
 
 Rhino-free (numpy and the standard library).
@@ -82,7 +82,7 @@ class Run:
         self._started = time.perf_counter()
         self.data = {"time": datetime.datetime.now().isoformat(timespec="seconds"), "command": command.split(":")[0],
                      "bar": str(bar).split("/")[-1], "settings": settings, "result": "failed", "seconds": None,
-                     "bases": [], "solved": None, "post_optimise": None, "margin": None}
+                     "bases": [], "solved": None, "margin": None}
 
     @_quiet
     def base(self, label: str, frame_mm) -> None:
@@ -103,28 +103,28 @@ class Run:
                                     for chain in chains[:CHAINS_PER_BASE]]
 
     @_quiet
-    def post(self, before: dict, after: dict) -> None:
-        """The post-optimise's chain before and after it: {"all_pairs": gap_entry, "body": gap_entry} each."""
-        self.data["post_optimise"] = {"before": before, "after": after}
-
-    @_quiet
-    def solved(self, states, frame_mm, chain_base_mm) -> None:
-        """The poses handed back, their base, and how far the post-optimise moved it from where the chain solved."""
-        self.data["result"] = "solved"
-        self.data["solved"] = {**base_entry(frame_mm), "joints_deg": {
-            _POSES[role]: joints_deg(states[role].robot_configuration) for role in _POSES}}
-        if self.data["post_optimise"] is not None:
-            frame, start = np.asarray(frame_mm, dtype=float), np.asarray(chain_base_mm, dtype=float)
-            local = np.linalg.solve(start, frame)
-            self.data["post_optimise"].update(
-                moved_mm=round(float(np.linalg.norm(frame[:3, 3] - start[:3, 3])), 1),
-                turned_deg=round(float(np.degrees(np.arctan2(local[1, 0], local[0, 0]))), 2))
+    def moved(self, from_mm, to_mm) -> None:
+        """How far the solve moved the base being tried, from where the search proposed it."""
+        start, frame = np.asarray(from_mm, dtype=float), np.asarray(to_mm, dtype=float)
+        local = np.linalg.solve(start, frame)
+        self.data["bases"][-1].update(
+            moved_mm=round(float(np.linalg.norm(frame[:3, 3] - start[:3, 3])), 1),
+            turned_deg=round(float(np.degrees(np.arctan2(local[1, 0], local[0, 0]))), 2))
 
     @_quiet
     def margin(self, tolerance, why: str, seconds: float) -> None:
-        """The certified margin of the base handed back (`ik_check.chain_tolerance`)."""
-        self.data["margin"] = {"sigma": round(float(tolerance.k), 2), "fails_first": why or None,
-                               "bases_checked": int(tolerance.checks), "seconds": round(float(seconds), 1)}
+        """The certified margin of the base being tried (`ik_check.chain_tolerance`)."""
+        self.data["bases"][-1]["margin"] = {
+            "sigma": round(float(tolerance.k), 2), "fails_first": why or None, "bases_checked": int(tolerance.checks),
+            "seconds": round(float(seconds), 1)}
+
+    @_quiet
+    def solved(self, states, frame_mm, index: int) -> None:
+        """The poses handed back and their base, which is the one tried at `index` in `bases`."""
+        self.data["result"] = "solved"
+        self.data["solved"] = {"label": self.data["bases"][index]["label"], **base_entry(frame_mm), "joints_deg": {
+            _POSES[role]: joints_deg(states[role].robot_configuration) for role in _POSES}}
+        self.data["margin"] = self.data["bases"][index].get("margin")
 
     @_quiet
     def write(self) -> None:

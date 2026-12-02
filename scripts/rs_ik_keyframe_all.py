@@ -408,7 +408,7 @@ def _ask_start_base(n_saved, n_total):
 
 @session_log.timed()
 def _solve_one(process, ctx, collisions, base_search="single", soups=None, moved=None, tight=None,
-               post_optimize=False, margins=None):
+               margins=None):
     """Solve one bar's chain on Cindy's mirror, from the process's scenes, at its placed base. True on success.
 
     Args:
@@ -420,8 +420,6 @@ def _solve_one(process, ctx, collisions, base_search="single", soups=None, moved
             solved, so the summary can say the saved base is not the one that was reviewed.
         tight (list | None): gets the bar id when it failed although its chain solved at some base, because wrist 1
             came too close to its own tool there (``ikf._own_tool_check``): such a chain is not saved.
-        post_optimize (bool): the PostOptimize toggle (``ikf._post_optimize``): also move the base as
-            ResolveCollision does. The branch with the most clearance is taken either way.
         margins (dict | None): gets bar id -> the certified margin of its new base in sigmas, None when it could not be
             measured (``ikf._certify``). Not with collisions off.
     """
@@ -439,7 +437,7 @@ def _solve_one(process, ctx, collisions, base_search="single", soups=None, moved
                 viz=None, urdf=process.robots[robot_id].urdf,
                 base_search=base_search, soups=soups, command=f"RSIKKeyframeAll: {bar_id}",
                 scene=scene, robot_id=robot_id, tight_out=too_close_at,
-                process=process, bar=f"bars/{bar_id}", post_optimize=post_optimize, margin_out=margin,
+                process=process, bar=f"bars/{bar_id}", margin_out=margin,
             )
         if solved is not None and moved is not None:
             placed_at = np.asarray(base_frame, dtype=float)
@@ -1099,7 +1097,7 @@ def main():
                 0, "RSIKKeyframeAll",
             )
             return
-        collisions, _mesh_mode, base_search, post_optimize = opts
+        collisions, _mesh_mode, base_search = opts
 
         # Solve each processable bar at its placed base (and, per BaseSearch, at other
         # bases after it). Esc stops the batch before the next bar: what is
@@ -1122,7 +1120,7 @@ def main():
                          if base_search == "optimise" else None)
             ok = _solve_one(process, ctx, collisions,
                             base_search=base_search, soups=bar_soups, moved=moved, tight=tight,
-                            post_optimize=post_optimize, margins=margins)
+                            margins=margins)
             if ok:
                 solved_ids.append(bar_id)
                 paint_bar(curve, COLOR_HAS_IK)

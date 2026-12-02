@@ -260,37 +260,29 @@ IK_STALE_COLOR = (230, 160, 30)  # amber
 OWN_TOOL_MIN_GAP_M = 0.001
 #: The one clearance rule of the keyframe chain, in metres as PyBullet measures it (about 3 mm true): every pair the
 #: base can change keeps this on all three keyframes. RSIKKeyframe's ranked solve accepts a chain only with it (moving
-#: the base to reach it, as ResolveCollision does, when a chain holds but is closer), ResolveCollision and
-#: post-optimise move the base until it holds, and CheckIK's tolerance measures how far the base may miss before it
+#: the base to reach it, as ResolveCollision does, when a chain is closer or overlaps a little), and CheckIK's tolerance measures how far the base may miss before it
 #: breaks. The same scale as OWN_TOOL_MIN_GAP_M, so such a chain also passes the wrist 1 flag.
 BASE_NUDGE_CLEARANCE_M = 0.001
 #: The solve moves the base to resolve collisions, as ResolveCollision does, when the best IK branch there overlaps by
-#: no more than this, metres (or keeps less than BASE_NUDGE_CLEARANCE_M). Deeper ones are left to the next base.
-BASE_NUDGE_FROM_OVERLAP_M = 0.010
+#: no more than this, metres (or keeps less than BASE_NUDGE_CLEARANCE_M). Deeper ones are left to the next base. (2 Dec
+#: 2026: of 13 bases 10 to 40 mm deep, the three 17 to 27 mm deep at B21, B35 and B169 ended at 3 sigma.)
+BASE_NUDGE_FROM_OVERLAP_M = 0.030
+#: The solve gives a base up when it is not clear after this many tried steps. (All 13 bases that cleared on 2 Dec 2026 did
+#: so within 2; the ones that did not went on for up to a minute.) ResolveCollision goes on as long as it helps.
+BASE_NUDGE_CLEAR_WITHIN = 3
 #: How far ResolveCollision may move the base origin (mm) and turn it (degrees) from the base the user picked.
 BASE_NUDGE_MAX_MM = 150.0
 BASE_NUDGE_MAX_DEG = 10.0
-#: Accepted steps before ResolveCollision stops (each step takes about 0.5-1 s).
+#: Kept steps at most (each takes about 1 s).
 BASE_NUDGE_MAX_STEPS = 25
 #: How far any arm joint may get from the candidate's own, degrees, before it counts as another IK branch.
 BASE_NUDGE_MAX_BRANCH_DEG = 45.0
-#: Once ResolveCollision has cleared the chain, it goes on moving the base to give Cindy's body (base link, bulkhead,
-#: wheels, the arm mounts) this much room from everything around it -- bars, joints, obstacles, other robots, her
-#: tools and the carried bar -- in metres as PyBullet measures it. A preference: every pair keeps
-#: BASE_NUDGE_CLEARANCE_M, the limits above still hold, and where the room cannot be reached it keeps the most it
-#: found. 0 = off (the base stops as soon as the chain is clear).
-BASE_NUDGE_BODY_ROOM_M = 0.05
-#: RSIKKeyframe's Optimize (and PostOptimize on a chain from tamp's solver): the IK branch with the most clearance at
-#: that base replaces the chain on screen when it keeps at least this much more, metres (`_post_optimize`). The ranked
-#: solve (`_solve_chain_ranked`) already takes the clearest chain.
-IK_BRANCH_MIN_GAIN_M = 0.0005
-#: The first default of the collision options' PostOptimize toggle (the last answer is remembered for the session):
-#: after a chain solves, run ResolveCollision's two passes on it -- every pair to BASE_NUDGE_CLEARANCE_M (which the
-#: ranked solve's chain keeps already), then Cindy's body to BASE_NUDGE_BODY_ROOM_M -- moving the base within
-#: BASE_NUDGE_MAX_MM / BASE_NUDGE_MAX_DEG.
-IK_POST_OPTIMIZE = False
+#: How far the base is moved on once it is clear: until the estimated tolerance (sigmas of BASE_TOLERANCE_SIGMA,
+#: `core.base_tolerance.raise_margin`) is this, or as far up as it goes within the limits above and with a straight way
+#: out. A little over the 3 sigma the certification looks for, because the estimate can be high.
+BASE_NUDGE_MARGIN_SIGMA = 3.5
 #: Write one JSON line per bar RSIKKeyframe / RSIKKeyframeAll solves (`core.ik_json_log`): the bases tried, the clearest
-#: IK branches at each, the chain that solved and what the post-optimise changed. Next to the session log, as
+#: IK branches at each, how far the base was moved, its margin, and the chain that solved. Next to the session log, as
 #: `logs/rs_session_..._ik.jsonl`; nothing is printed. Read at the start of each command.
 IK_JSON_LOG = True
 #: RSIKMaintenance > CheckIK > Tolerance (`core.base_tolerance`): how far Cindy's base may miss its saved spot before
@@ -300,7 +292,8 @@ IK_JSON_LOG = True
 #: BASE_NUDGE_CLEARANCE_M, as ResolveCollision asks (so wrist 1 keeps its gap to its own tool too). Only the three
 #: keyframe poses are checked, not the straight insert and retreat motions between them.
 BASE_TOLERANCE_SIGMA = (10.0, 10.0, 1.5)
-#: CheckIK names the bars whose base holds less than this many sigmas.
+#: A base should hold this many sigmas. The base search goes on when a base that works is certified under it
+#: (IK_BASE_SEARCH_WEAK_TRIES); CheckIK names the bars whose base holds less.
 BASE_TOLERANCE_WARN_SIGMA = 2.0
 
 # ---------------------------------------------------------------------------
@@ -642,6 +635,9 @@ DEBUG_BASE_REGION_SHADE = "cost"
 # ---------------------------------------------------------------------------
 IK_BASE_SEARCH = "optimise"
 IK_BASE_SEARCH_MAX_PROPOSALS = 20         # optimised bases the arms are tried at; the first is the picked one's
+# A base that works but is certified under BASE_TOLERANCE_WARN_SIGMA does not end the search: so many more bases are
+# tried, and the best of all is taken.
+IK_BASE_SEARCH_WEAK_TRIES = 5
 # How far a proposal may be turned from the picked heading. The bar's left / right tools
 # were assigned from that heading: past 90 deg the arms would cross.
 IK_BASE_SEARCH_FACING_DEG = 90.0

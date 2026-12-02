@@ -34,10 +34,12 @@ def _solve(module, on):
     run.outcome("arms at home hit something")
     run.base("optimised 1", turned)
     run.outcome("solved", chains=[_chain(-0.0042)] * 5, band=0.015)
-    run.post({"all_pairs": None}, {"all_pairs": None})
-    run.solved({role: SimpleNamespace(robot_configuration=_configuration()) for role in ("M1", "M2", "M3")},
-               turned, np.eye(4))
+    run.moved(np.eye(4), turned)
     run.margin(SimpleNamespace(k=1.3125, checks=76), "retreat (M3): a x b (0.3 mm)", 4.04)
+    run.base("optimised 2", np.eye(4))
+    run.outcome("solved")
+    run.margin(SimpleNamespace(k=0.5, checks=60), "", 4.0)
+    run.solved({role: SimpleNamespace(robot_configuration=_configuration()) for role in ("M1", "M2", "M3")}, turned, 1)
     run.write()
 
 
@@ -55,17 +57,18 @@ def test_one_line_per_bar(log):
     assert len(lines) == 2
     data = json.loads(lines[0])
     assert (data["bar"], data["command"], data["result"]) == ("B52", "RSIKKeyframeAll", "solved")
-    seed, tried = data["bases"]
+    seed, tried, weaker = data["bases"]
     assert seed["result"] == "arms at home hit something" and "best_chains" not in seed
     assert tried["heading_deg"] == 90.0 and tried["chain_count"] == 5
     assert len(tried["best_chains"]) == module.CHAINS_PER_BASE
     best = tried["best_chains"][0]
     assert (best["clearance_mm"], best["pair"], best["pose"]) == (-4.2, ["a", "b"], "retreat")
     assert best["assembled_joints_deg"]["right"][1] == pytest.approx(np.degrees(0.1), abs=0.01)
-    assert data["post_optimise"]["turned_deg"] == 90.0
+    assert tried["turned_deg"] == 90.0 and weaker["margin"]["sigma"] == 0.5
+    assert data["solved"]["label"] == "optimised 1"  # the better of the two, not the last
     assert data["margin"] == {"sigma": 1.31, "fails_first": "retreat (M3): a x b (0.3 mm)", "bases_checked": 76,
                               "seconds": 4.0}
-    assert data["post_optimise"]["moved_mm"] == pytest.approx(np.hypot(130.0, 40.0), abs=0.1)
+    assert tried["moved_mm"] == pytest.approx(np.hypot(130.0, 40.0), abs=0.1)
 
 
 def test_an_error_in_the_log_does_not_reach_the_solve(log):

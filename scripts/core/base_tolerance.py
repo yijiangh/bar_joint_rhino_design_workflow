@@ -11,7 +11,11 @@ a direction is first checked once, at the smallest radius found so far: when it 
 answer smaller and costs one check. Only a direction that fails there is bisected, about 5 checks each. A base costs about 40 to 80 checks,
 instead of a bisection in every direction (about 200).
 
-Rhino-free (numpy only).
+`raise_margin` moves a base to where its tolerance is larger, out of an overlap first if there is one: a linear estimate
+of it, from how every distance changes with the base, raised by linear programs (docs/note.md section 37). The estimate
+steers, `certify` judges.
+
+Rhino-free (numpy and scipy).
 
 - ! Like any search along rays, it assumes the passing bases form no pockets between two directions and that along
   one direction the bases pass up to some radius and then fail. Between the spread directions (gaps up to about
@@ -20,9 +24,10 @@ Rhino-free (numpy only).
 
 from __future__ import annotations
 
-from typing import Callable, List, NamedTuple, Sequence
+from typing import Callable, List, Mapping, NamedTuple, Optional, Sequence
 
 import numpy as np
+from scipy.optimize import linprog
 
 #: The drive's placement error, one sigma: forward mm, sideways mm, turn in radians.
 SIGMA = (10.0, 10.0, np.radians(1.5))
@@ -32,6 +37,15 @@ DIRECTIONS = 32
 K_MAX = 3.0
 #: The bisection stops when the radius is known to this many sigmas.
 RESOLUTION = 0.1
+
+
+#: `raise_margin`, in sigmas: the finite-difference step, and the trust radius (first, largest, and the one it gives up
+#: below).
+PROBE = 0.1
+RADIUS, RADIUS_MAX, RADIUS_MIN = 1.0, 3.0, 0.02
+#: The share of the promised gain a step must really make, the smallest promised gain worth a step (sigmas), and what a
+#: sigma of move costs in the step's program, so that a direction nobody needs stays at 0.
+ACCEPT_RATIO, MIN_GAIN, MOVE_COST = 0.1, 0.01, 0.002
 
 
 class Tolerance(NamedTuple):
@@ -110,6 +124,133 @@ def certify(frame_mm, check_many: Callable[[List[np.ndarray]], Sequence[bool]], 
         else:
             low = middle
     return Tolerance(low, failing, checks)
+
+
+class Margin(NamedTuple):
+    """The linear estimate of a base's tolerance (`estimate`).
+
+    Attributes:
+        k: In sigmas: how far the first limit is, along its own steepest direction. Below 0: it fails already (an overlap,
+            too little clearance), and this far is the way out of it.
+        key: That limit.
+        room: Per limit, what is left until it fails (N,), in its own unit.
+        slopes: Per limit, how its room changes per sigma of (forward, sideways, turn), (N, 3).
+    """
+
+    k: float
+    key: object
+    room: np.ndarray
+    slopes: np.ndarray
+
+
+class Raised(NamedTuple):
+    """Where `raise_margin` ended: the base frame (4, 4) in mm, its estimate, and how many steps it took."""
+
+    frame: np.ndarray
+    margin: Margin
+    steps: int
+
+
+def estimate(frame_mm, measure: Callable[[List[np.ndarray]], Sequence[Optional[Mapping]]], *, sigma=SIGMA,
+             far: float = np.inf) -> Optional[Margin]:
+    """The linear estimate of a base's tolerance, from it and one base `PROBE` sigmas away per direction.
+
+    Every limit i has room h_i left and slopes g_i per sigma. An error of k sigmas takes at most k |g_i| of it, so the
+    limits hold up to k = min h_i / |g_i|.
+
+    Args:
+        frame_mm: The base frame (4, 4), translation in mm.
+        measure: base frames -> for each, {limit: what is left until it fails} (below 0: failed), or None where the base
+            cannot be measured (an arm cannot follow, off the ground).
+        sigma: One sigma of the drive's error (forward mm, sideways mm, turn radians).
+        far: What a limit listed at the base but not at a probe counts as there (at least its value at the base).
+
+    Returns:
+        Margin | None: None where the base, or both sides of a direction, cannot be measured.
+    """
+    frame, scale = np.asarray(frame_mm, dtype=float), np.asarray(sigma, dtype=float)
+
+    def beside(axis: int, sign: float) -> np.ndarray:
+        return moved(frame, *(sign * PROBE * np.eye(3)[axis] * scale))
+
+    here, *ahead = measure([frame] + [beside(axis, 1.0) for axis in range(3)])
+    if not here:
+        return None
+    sides = [(1.0, found) for found in ahead]
+    blocked = [axis for axis in range(3) if ahead[axis] is None]
+    if blocked:
+        for axis, found in zip(blocked, measure([beside(axis, -1.0) for axis in blocked])):
+            if found is None:
+                return None
+            sides[axis] = (-1.0, found)
+    keys = list(here)
+    room = np.array([here[key] for key in keys], dtype=float)
+    slopes = np.array([[sign * (found.get(key, max(far, here[key])) - here[key]) / PROBE for sign, found in sides]
+                       for key in keys], dtype=float)
+    ratios = room / np.maximum(np.linalg.norm(slopes, axis=1), 1e-9)
+    first = int(np.argmin(ratios))
+    return Margin(float(ratios[first]), keys[first], room, slopes)
+
+
+def raise_margin(frame_mm, measure, allowed: Callable[[np.ndarray], bool], *, aim: float, sigma=SIGMA,
+                 far: float = np.inf, max_steps: int = 25, clear_within: Optional[int] = None,
+                 stop: Callable[[], bool] = lambda: False,
+                 on_step: Optional[Callable[[int, np.ndarray, Margin], None]] = None) -> Optional[Raised]:
+    """Move a base until its estimated tolerance reaches `aim` sigmas, or as far up as it goes. One search from an overlap
+    (below 0) over clear (0) to a base the drive may miss.
+
+    Per step the linear program that puts the base deepest inside its limits, measured in sigmas,
+
+        maximise k  subject to  h_i + g_i . delta >= k |g_i|  (every limit),  k <= aim,  |delta_j| <= radius
+
+    (delta in sigmas: forward, sideways, turn). The step is kept when the estimate at the new base, with its own slopes,
+    rose by `ACCEPT_RATIO` of what was promised; the radius doubles after a good step and halves after a poor or refused
+    one. So the estimate at the end is never below the one at the start.
+
+    Args:
+        frame_mm: The base to start from (4, 4), mm.
+        measure, sigma, far: As `estimate`.
+        allowed: base frame -> may the base stand there? Asked before it is measured.
+        aim: Where to stop, sigmas.
+        max_steps: Kept steps at most.
+        clear_within: Give up when the estimate is still below 0 after this many tried steps; None: go on as long as it
+            rises.
+        stop: Asked before each step; True ends with the base reached so far.
+        on_step: Called after each kept step with (steps, frame, margin).
+
+    Returns:
+        Raised | None: None when the start cannot be measured.
+    """
+    scale = np.asarray(sigma, dtype=float)
+    frame = np.asarray(frame_mm, dtype=float)
+    here = estimate(frame, measure, sigma=sigma, far=far)
+    if here is None:
+        return None
+    steps, tried, radius = 0, 0, RADIUS
+    while here.k < aim and steps < max_steps and radius >= RADIUS_MIN and not stop():
+        if clear_within is not None and here.k < 0.0 and tried >= clear_within:
+            break
+        tried += 1
+        size = np.linalg.norm(here.slopes, axis=1)
+        solved = linprog([MOVE_COST] * 6 + [-1.0], A_ub=np.hstack([-here.slopes, here.slopes, size[:, None]]),
+                         b_ub=here.room, bounds=[(0.0, radius)] * 6 + [(None, aim)], method="highs")
+        if not solved.success:
+            break
+        promised = float(solved.x[6]) - here.k
+        if promised < MIN_GAIN:
+            break
+        trial = moved(frame, *((solved.x[:3] - solved.x[3:6]) * scale))
+        there = estimate(trial, measure, sigma=sigma, far=far) if allowed(trial) else None
+        ratio = (min(there.k, aim) - here.k) / promised if there is not None else -np.inf
+        if ratio > ACCEPT_RATIO:
+            frame, here, steps = trial, there, steps + 1
+            if on_step is not None:
+                on_step(steps, frame, here)
+        if ratio > 0.75:
+            radius = min(2.0 * radius, RADIUS_MAX)
+        elif ratio < 0.25:
+            radius *= 0.5
+    return Raised(frame, here, steps)
 
 
 def words(k: float, sigma=SIGMA, k_max: float = K_MAX) -> str:

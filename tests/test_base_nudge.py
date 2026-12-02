@@ -1,5 +1,4 @@
-"""ResolveCollision's base nudge (`core.base_nudge`): the frame, the search that raises the smallest distance, the
-branch tests, and the whole chain on the planning fixture (ssik through its sidecar; skipped without it)."""
+"""ResolveCollision's base nudge (`core.base_nudge`): the frame, the branch tests, and the whole chain on the planning fixture (ssik through its sidecar; skipped without it)."""
 
 from contextlib import contextmanager
 from types import SimpleNamespace
@@ -8,7 +7,7 @@ import numpy as np
 import pytest
 
 from core import base_nudge
-from core.base_nudge import Trial, branch_change, frame_at, raise_clearance, turn_centre
+from core.base_nudge import branch_change, frame_at, turn_centre
 
 # ---------------------------------------------------------------------------
 # frame_at / turn_centre
@@ -54,133 +53,6 @@ def test_turn_centre_is_the_targets_centroid_in_the_seeds_plane():
 
 
 # ---------------------------------------------------------------------------
-# raise_clearance on a point robot between walls
-# ---------------------------------------------------------------------------
-
-def _walls(left_count=3, a=0.005, b=0.016, refuse_beyond=None, why="home"):
-    """A robot at x = u[0] between a left wall at -a (counted `left_count` times) and a right wall at +b."""
-
-    def evaluate(u):
-        x = float(u[0])
-        if refuse_beyond is not None and x > refuse_beyond:
-            return Trial(False, why)
-        found = {(f"M{i}", "robot", "left"): x + a for i in range(1, left_count + 1)}
-        found[("M1", "robot", "right")] = b - x
-        return Trial(True, distances=found)
-
-    return evaluate
-
-
-def test_the_minimum_is_raised_where_least_squares_would_stop_short():
-    """A corridor 21 mm wide for a 10 mm clearance: x in [5, 6] mm clears every pair. Least squares on the shortfalls
-    from an aim of 20 mm (the first plan: max(0, 20 mm - d)), three pairs pushing from the left and one from the
-    right, settles at x = 10.25 mm, where the right pair has only 5.75 mm; raising the smallest distance ends inside
-    the strip."""
-    outcome = raise_clearance(_walls(), need=0.010, aim=0.020, band=0.1)
-    assert outcome.status == "clear"
-    assert 0.005 - 1e-9 <= outcome.u[0] <= 0.006 + 1e-9
-    assert outcome.trial.lowest(0.1) >= 0.010
-    assert abs(outcome.u[1]) < 1e-9 and abs(outcome.u[2]) < 1e-9  # the directions no pair cares about stay put
-
-
-def test_already_clear_moves_nothing_and_a_refused_seed_does_not_start():
-    clear = raise_clearance(_walls(a=0.02, b=0.02), need=0.010, aim=0.020, band=0.1)
-    assert clear.status == "clear" and clear.steps == 0 and not clear.u.any()
-    start = raise_clearance(lambda u: Trial(False, "home"), need=0.01, aim=0.02, band=0.1)
-    assert (start.status, start.why) == ("start", "home")
-
-
-def test_a_refused_region_ends_with_its_reason_at_the_best_allowed_base():
-    """The way out is past x = 3 mm, where the base is refused: it stops there and says why."""
-    outcome = raise_clearance(_walls(refuse_beyond=0.003), need=0.010, aim=0.020, band=0.1)
-    assert (outcome.status, outcome.why) == ("refused", "home")
-    assert 0.0 < outcome.u[0] <= 0.003
-    assert outcome.trial.lowest(0.1) == pytest.approx(outcome.u[0] + 0.005)
-
-
-def test_an_impossible_corridor_is_a_local_optimum_and_esc_stops():
-    """8 mm wide for a 10 mm clearance: the best is the middle, which still lacks 6 mm."""
-    narrow = raise_clearance(_walls(a=0.002, b=0.006), need=0.010, aim=0.020, band=0.1)
-    assert narrow.status == "optimum"
-    assert narrow.u[0] == pytest.approx(0.002, abs=1e-4)
-    stopped = raise_clearance(_walls(a=0.002, b=0.006), need=0.010, aim=0.020, band=0.1,
-                              stop=lambda: True)
-    assert stopped.status == "stopped" and stopped.steps == 0
-
-
-def test_a_bound_is_a_refusal_like_any_other():
-    """The evaluator's bound (ChainProbe's 150 mm / 10 deg) ends the search with its reason, not as an optimum."""
-    outcome = raise_clearance(_walls(refuse_beyond=0.003, why="bound"), need=0.010, aim=0.020, band=0.1)
-    assert (outcome.status, outcome.why) == ("refused", "bound")
-    assert 0.0 < outcome.u[0] <= 0.003
-
-
-def test_a_model_that_overpromises_is_stalled_not_an_optimum():
-    """A pair whose distance its finite difference misjudges (a kink just beyond the probe): every step falls short
-    of the prediction, the radius shrinks to nothing, and the stop is "stalled", since the same LP at the largest
-    radius still promises a gain."""
-
-    def evaluate(u):
-        x = float(u[0])
-        # ? Rises with x over the 2 mm probe step, then falls back: a kink between the probe and any step.
-        value = -0.005 + (x if x <= 0.002 else 0.004 - x)
-        return Trial(True, distances={("M1", "robot", "post"): value})
-
-    outcome = raise_clearance(evaluate, need=0.001, aim=0.002, band=0.1)
-    assert outcome.status == "stalled", outcome
-
-
-# ---------------------------------------------------------------------------
-# The room pass: the body's minimum, every pair above a floor
-# ---------------------------------------------------------------------------
-
-BODY_PAIR = ("M2", "robots/cindy/base_link", "bars/B9")
-ARM_PAIR = ("M2", "robots/cindy/left_ur_arm_forearm_link", "bars/B12")
-
-
-def _room(body=0.010, arm=0.003):
-    """Moving the base x along gives the body x more room from B9 and takes x / 2 from the forearm's gap to B12."""
-
-    def evaluate(u):
-        x = float(u[0])
-        return Trial(True, distances={BODY_PAIR: body + x, ARM_PAIR: arm - 0.5 * x})
-
-    return evaluate
-
-
-def _body(key):
-    return key[1].endswith("base_link")
-
-
-def test_the_room_pass_stops_where_an_arm_pair_reaches_the_floor():
-    """The body wants 50 mm, but at x = 4 mm the forearm is down to the 1 mm floor: the steps stop
-    FLOOR_MARGIN_M above it, at x = 3 mm, and it is an optimum. Without the floor the body gets its room and the
-    forearm goes into the bar."""
-    outcome = raise_clearance(_room(), need=0.050, aim=0.051, band=0.2, counts=_body, floor=0.001)
-    assert outcome.status == "optimum", outcome
-    assert outcome.u[0] == pytest.approx(0.003, abs=1e-4)
-    assert 0.001 <= outcome.trial.distances[ARM_PAIR] <= 0.001 + 2 * base_nudge.FLOOR_MARGIN_M
-    assert outcome.trial.distances[BODY_PAIR] == pytest.approx(0.013, abs=1e-4)
-    assert abs(outcome.u[1]) < 1e-9 and abs(outcome.u[2]) < 1e-9
-    free = raise_clearance(_room(), need=0.050, aim=0.051, band=0.2, counts=_body)
-    assert free.status == "clear" and free.trial.distances[ARM_PAIR] < 0.0
-
-
-def test_the_room_pass_takes_the_shortest_move_to_the_room_from_where_it_starts():
-    """With the forearm far away the body gets its 50 mm (aim 51), moving no further than that, from `start`;
-    Esc keeps the start."""
-    start = np.array([0.002, 0.0, 0.0])
-    outcome = raise_clearance(_room(arm=0.1), need=0.050, aim=0.051, band=0.2, counts=_body, floor=0.001, start=start)
-    assert outcome.status == "clear"
-    assert 0.040 - 1e-9 <= outcome.u[0] <= 0.041 + 1e-6
-    stopped = raise_clearance(_room(), need=0.050, aim=0.051, band=0.2, counts=_body, floor=0.001, start=start,
-                              stop=lambda: True)
-    assert stopped.status == "stopped" and np.allclose(stopped.u, start)
-    under = raise_clearance(_room(arm=0.0005), need=0.050, aim=0.051, band=0.2, counts=_body, floor=0.001)
-    assert (under.status, under.why) == ("start", "floor")
-
-
-# ---------------------------------------------------------------------------
 # branch_change
 # ---------------------------------------------------------------------------
 
@@ -212,12 +84,6 @@ def test_the_shoulder_by_the_jacobian_the_spread_and_the_limits():
     far[0] += np.radians(60)
     assert branch_change(far, SEEDQ, LOWER, UPPER, np.radians(45)).startswith("configuration")
     assert branch_change(SEEDQ, SEEDQ, [0.5] * 6, UPPER, np.radians(45)).startswith("joints")
-
-
-def test_every_stop_has_a_message():
-    for key in ("optimum", "stalled", "steps", "stopped", "evaluations", "bound", "ground", "home", "reach", "branch",
-                "start_home", "start_ground", "start_branch", "fixed", "floor", "room_optimum", "room_steps"):
-        assert key in base_nudge.MESSAGES
 
 
 # ---------------------------------------------------------------------------
@@ -300,7 +166,7 @@ def _with_crate(setup, overlap: float = 0.003, along: float = 0.5):
 
 def _with_box_behind(setup, gap: float = 0.020):
     """The fixture's process with a 100 mm box behind Cindy's chassis, low (centre 0.2 m up), `gap` metres from the
-    nearest of her parts: what the room pass pushes the base away from."""
+    nearest of her parts: what limits the base's margin."""
     return _placed(setup, BOX, lambda s: np.array([-0.4 - s, 0.0, 0.2]), 0.1,
                    lambda part: part.startswith("robots/cindy/"), gap)
 
@@ -331,7 +197,7 @@ def _reach_chain(setup, process):
             planner, movements["M2"].start_state, seed, frame_to_mm4(targets["left"]), frame_to_mm4(targets["right"]),
             groups=groups)}
         moving = base_nudge.base_groups("robots/cindy", rcell.robot_model, arms, movements["M2"].start_state)
-        band = base_nudge.band_for(0.002)
+        band = base_nudge.RANKING_BAND_M
         table = base_nudge.chain_table(planner, store, "robots/cindy", movements, scenes, seed, "M2", enumerated,
                                        moving.depends, band, groups)
         # * The candidate holding the reach pose (the bar was built from it).
@@ -359,14 +225,23 @@ def _probe(at, band):
         max_mm=150.0, max_deg=10.0, branch_deg=45.0, log=lambda *_: None)
 
 
-def _passes_the_full_check(at, outcome):
-    """The followed poses at the nudged base pass compas_fab's full collision check (`base_nudge.full_check`)."""
-    assert base_nudge.full_check(at.planner, outcome.trial.data.states) == ("", "")
+def _raise(at, aim, **options):
+    """`base_tolerance.raise_margin` on the chain, as RSIKKeyframe runs it: (the probe, what it raised, the trial there)."""
+    from core import base_tolerance
+    from core.process_planning import home_distances
+
+    band = base_nudge.MARGIN_BAND_M
+    probe = _probe(at, band)
+    home = home_distances(at.process, at.store, "bars/B1", band, log=lambda *_: None)
+    raised = base_tolerance.raise_margin(np.eye(4), lambda frames: probe.limits(frames, 0.001, home), lambda frame: True,
+                                         aim=aim, far=band, max_steps=15, **options)
+    trial = probe(base_nudge.nudge_of(np.eye(4), raised.frame, probe.centre_mm, probe.rho_m))
+    return probe, raised, trial
 
 
 def test_resolve_moves_the_base_off_a_crate_and_its_poses_pass_the_full_check(setup):
-    """A crate 3 mm into the left forearm: the nudge moves the base until every pair the base can change keeps
-    1 mm, on the same branch, with the real home check; the poses it followed there pass compas_fab's full check."""
+    """A crate 3 mm into the left forearm: the base moves until every pair the base can change keeps 1 mm and on to a
+    margin, on the same branch, with the real home check; the poses it followed there pass compas_fab's full check."""
     _ssik_or_skip()
     with _reach_chain(setup, _with_crate(setup)) as at:
         chain, band = at.chain, at.band
@@ -376,51 +251,53 @@ def test_resolve_moves_the_base_off_a_crate_and_its_poses_pass_the_full_check(se
         overlaps = {key: round(d, 4) for key, d in chain.distances.items() if d < 0}
         assert all(CRATE in key for key in overlaps), overlaps
         assert overlaps[("M2", FOREARM, CRATE)] == pytest.approx(-0.003, abs=3e-4)
-        probe = _probe(at, band)
-        here = probe(np.zeros(3))
+        here = _probe(at, band)(np.zeros(3))
         assert here.allowed
         assert here.lowest(band) == pytest.approx(chain.lowest(band), abs=2e-4)  # the same poses, two ways
         steps = []
-        outcome = raise_clearance(probe, need=0.001, aim=0.002, band=band, max_steps=15,
-                                  on_step=lambda n, u, trial: steps.append(trial.lowest(band)))
-        assert outcome.status == "clear", outcome
-        assert outcome.trial.lowest(band) >= 0.001
-        assert steps == sorted(steps)  # every accepted step raised the minimum
-        moved_mm, turned_deg = probe.moved(outcome.u)
+        probe, raised, trial = _raise(at, 1.0, on_step=lambda n, frame, margin: steps.append(margin.k))
+        assert steps == sorted(steps)  # every kept step raised the estimate
+        assert raised.margin.k >= 0.0, raised.margin.key
+        assert trial.allowed and trial.lowest(probe.band) >= 0.001
+        moved_mm, turned_deg = probe.moved(base_nudge.nudge_of(np.eye(4), raised.frame, probe.centre_mm, probe.rho_m))
         assert 0.0 < moved_mm <= 150.0 and abs(turned_deg) <= 10.0
-        _passes_the_full_check(at, outcome)
+        assert base_nudge.full_check(at.planner, trial.data.states) == ("", "")
 
 
-def test_the_room_pass_moves_the_body_off_a_box_and_keeps_every_pair(setup):
-    """A box 20 mm behind the chassis, nothing overlapping: the room pass (as ResolveCollision runs it after a
-    clear) moves the base until the body keeps 50 mm, every step adding room and every pair keeping 1 mm; the poses it
-    followed there pass compas_fab's full check."""
+def test_the_base_moves_off_a_box_and_its_certified_tolerance_grows(setup):
+    """A box 10 mm behind the chassis, nothing overlapping: the base is clear, but may miss its spot by less than a sigma
+    backward. It moves away from the box; the certified tolerance, which the search does not use, grows with the
+    estimate, every pair keeps 1 mm, and the poses pass compas_fab's full check."""
+    from core import base_tolerance
+    from core.process_planning import home_distances
+
     _ssik_or_skip()
-    with _reach_chain(setup, _with_box_behind(setup)) as at:
-        assert at.chain.lowest(at.band) >= 0.001  # clear at the seed: only the room is missing
-        band = base_nudge.band_for(0.051)
+    with _reach_chain(setup, _with_box_behind(setup, gap=0.010)) as at:
+        assert at.chain.lowest(at.band) >= 0.001  # clear at the seed: only the margin is missing
+        band = base_nudge.MARGIN_BAND_M
         probe = _probe(at, band)
+        home = home_distances(at.process, at.store, "bars/B1", band, log=lambda *_: None)
 
-        def body(trial):
-            return min((d for key, d in trial.distances.items() if at.moving.body_world(key[1], key[2])),
-                       default=band)
+        def certified(frame):
+            def check(frames):
+                trials = probe.many([base_nudge.nudge_of(np.eye(4), f, probe.centre_mm, probe.rho_m) for f in frames])
+                return [trial.allowed and trial.lowest(band) >= 0.001 for trial in trials]
 
-        here = probe(np.zeros(3))
-        assert body(here) == pytest.approx(0.020, abs=2e-4)
-        nearest = min((key for key in here.distances if at.moving.body_world(key[1], key[2])),
-                      key=here.distances.get)
-        assert BOX in nearest
-        steps = []
-        outcome = raise_clearance(probe, need=0.050, aim=0.051, band=band, max_steps=15,
-                                  counts=lambda key: at.moving.body_world(key[1], key[2]), floor=0.001,
-                                  on_step=lambda n, u, trial: steps.append(body(trial)))
-        assert outcome.status == "clear", outcome
-        assert body(outcome.trial) >= 0.050
-        assert outcome.trial.lowest(band) >= 0.001  # the floor
-        assert steps == sorted(steps)  # every accepted step added room
-        moved_mm, turned_deg = probe.moved(outcome.u)
-        assert 25.0 < moved_mm <= 150.0 and abs(turned_deg) <= 10.0
-        _passes_the_full_check(at, outcome)
+            return base_tolerance.certify(frame, check).k
+
+        def measure(frames):
+            return probe.limits(frames, 0.001, home)
+
+        before = base_tolerance.estimate(np.eye(4), measure, far=band)
+        assert any(BOX in str(part) for part in before.key), before.key
+        assert before.k == pytest.approx(certified(np.eye(4)), abs=0.3)
+        raised = base_tolerance.raise_margin(np.eye(4), measure, lambda frame: True, aim=2.5, far=band, max_steps=15)
+        assert raised.steps > 0
+        assert raised.margin.k > before.k + 0.5
+        assert certified(raised.frame) > certified(np.eye(4)) + 0.5
+        trial = probe(base_nudge.nudge_of(np.eye(4), raised.frame, probe.centre_mm, probe.rho_m))
+        assert trial.allowed and trial.lowest(band) >= 0.001
+        assert base_nudge.full_check(at.planner, trial.data.states) == ("", "")
 
 
 def test_the_ranked_solve_finds_a_chain_at_least_as_clear_as_tamps_without_its_collision_checks(setup, monkeypatch):

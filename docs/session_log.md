@@ -87,15 +87,14 @@ the session log: 2-4 kB for a bar, more when many bases were tried. Nothing is p
 | Field | Meaning |
 | --- | --- |
 | `time`, `command`, `bar`, `settings`, `result`, `seconds` | When the solve began, which command and bar, the options, `solved` or `failed`, how long. |
-| `bases` | Every base tried, in order: `label` (`seed`, `optimised 3`), position in mm, `heading_deg` (Cindy's forward direction from world +X, seen from above), `result` and, when out of reach, `detail`. |
+| `bases` | Every base tried, in order: `label` (`seed`, `optimised 3`), position in mm, `heading_deg` (Cindy's forward direction from world +X, seen from above), `result` and, when out of reach, `detail`. Where the chain solved: `moved_mm` and `turned_deg` (how far the solve moved the base from there) and `margin`, its certified margin: `sigma` (capped at 3), what `fails_first` just outside it (`null`: nothing up to 3 sigma), `bases_checked` and `seconds`. |
 | `bases[].chain_count`, `best_chains` | Where the IK branches were ranked: how many chains, and the three clearest, each with `clearance_mm` (negative = overlap), the `pair` and `pose` that limit it, and the joints at assembled. |
-| `solved` | The base and the joints (approach, assembled, retreat) handed back. |
-| `post_optimise` | PostOptimize: `before` and `after`, each with the nearest of `all_pairs` and the nearest pair of Cindy's `body`, then `moved_mm` and `turned_deg`. `null` when it was off, or gave up and kept the solved chain. |
-| `margin` | The certified margin of that base: `sigma` (capped at 3), what `fails_first` just outside it (`null`: nothing up to 3 sigma), `bases_checked` and `seconds`. `null` with collisions off or when it could not be measured. |
+| `solved` | The base and the joints (approach, assembled, retreat) handed back, and the `label` of the base tried that it is: the best one, not always the last. |
+| `margin` | The `margin` of that base. `null` with collisions off or when it could not be measured. |
 
 Joints are in degrees, shoulder pan to wrist 3. A `null` pair means nothing was nearer than the `clearance_mm` given, the
 distance up to which pairs are listed. What is changed afterwards by hand (Optimize or ResolveCollision in the preview, a
-refused preview) is not in it. With PostOptimize on and a base that moved, the log costs about 1.5 s for that bar.
+refused preview) is not in it.
 
 ```python
 import json

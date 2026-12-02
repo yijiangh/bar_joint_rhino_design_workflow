@@ -15,10 +15,12 @@ The search only proposes bases. Every proposal is accepted or rejected by the fu
    near a base that failed.
 2. **Descend** from it (section 5) in the simplified cost: arm extension, clearance, way out.
 3. **Try the arms** at the base it ends at: every IK branch, the one with the most clearance.
-4. **Resolve collisions.** When the best branch keeps less than 1 mm, or overlaps by up to 10 mm
-   (`BASE_NUDGE_FROM_OVERLAP_M`), the base moves as ResolveCollision moves it, until everything keeps 1 mm.
-   PostOptimize then goes on for 50 mm of room around Cindy's body.
-5. **It works: done. It fails: remember this base** and go to 1.
+4. **Move the base** (`docs/note.md` §37). For the best branch, up to 30 mm of overlap (`BASE_NUDGE_FROM_OVERLAP_M`), it
+   moves out of the overlap and on to where the drive may miss it by more. Not clear after 3 tries
+   (`BASE_NUDGE_CLEAR_WITHIN`): the base has failed.
+5. **Certify it**: how far the drive may really miss it (`core.base_tolerance.certify`). 2 sigma or more: done.
+   Less: the base works, but is only remembered. After 5 more bases (`IK_BASE_SEARCH_WEAK_TRIES`) the best one is taken.
+6. **It failed or is weak: remember this base** and go to 1.
 
 The arms are tried at descended bases only, not at the seed as it is. A user who wants their own base takes
 `BaseSearch = Single`: that base is checked and not moved.
@@ -110,7 +112,7 @@ enough.
 
 - **The requirement** (`drives_out`), once per base before it is proposed, and again by the solve: with the arms at
   home it is checked every 100 mm along its heading up to 1000 mm (`IK_BASE_SEARCH_DRIVE_MM`; 0 = off), backward, then
-  forward. No base is moved to one without it by the solve or PostOptimize. With `BaseSearch = Single` and in
+  forward. No base is moved to one without it by the solve. With `BaseSearch = Single` and in
   ResolveCollision, where the user decides, it is only a warning.
 - **While searching** (`looks_out`), for every start and every step of a descent: one check 500 mm backward, and one
   forward if that hits. Neither free costs $D = 10$, more than any usable base, so a descent does not leave the bases

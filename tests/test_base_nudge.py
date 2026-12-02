@@ -498,3 +498,27 @@ def test_the_home_check_is_the_monitors_home_in_the_way_homes_world(setup):
     boxed = rebuild(bodies={BOX: BodySpec(BOX, Pose(tuple(wrist)), Geometry((box,), (box,)))},
                     approach=reach, assembled=reach, retreat=reach)
     assert home_check(boxed, store, "bars/B1", log=lambda *_: None)(np.eye(4)) is None
+
+
+def test_an_arm_is_followed_at_any_heading_of_the_base(setup):
+    """The Jacobian is the world's however the base is turned, so Newton's method converges at every heading."""
+    from compas.geometry import Frame
+
+    process, _store, *_ = setup
+    with _reach_chain(setup, process) as at:
+        rcell = at.planner.client.robot_cell
+        group = at.groups[0]
+        names, end = list(rcell.get_configurable_joint_names(group)), rcell.get_end_effector_link_name(group)
+        for degrees in (0.0, 60.0, 90.0, 178.0):
+            angle = np.radians(degrees)
+            frame = np.eye(4)
+            frame[:2, :2] = [[np.cos(angle), -np.sin(angle)], [np.sin(angle), np.cos(angle)]]
+            state = base_nudge.chain_state(at.movements, at.chain, "M2", frame)
+            at.planner.set_robot_cell_state(state)
+            seed = np.array(base_nudge.group_values(state, group, rcell))
+            wanted = seed + np.radians([1.0, -1.0, 1.5, 1.0, -1.0, 2.0])
+            point, rotation, _ = base_nudge._arm_pose_and_jacobian(at.planner.client, names, end, wanted)
+            target = Frame(point.tolist(), rotation[:, 0].tolist(), rotation[:, 1].tolist())
+            found = base_nudge.follow_arm(at.planner.client, names, end, seed, target)
+            assert found is not None, degrees
+            assert np.allclose(found[0], wanted, atol=1e-4), degrees

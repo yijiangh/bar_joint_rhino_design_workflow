@@ -476,7 +476,11 @@ def _arm_pose_and_jacobian(client, joint_names: Sequence[str], end_link: str, va
     #   it a mass, the Jacobian would start with 6 base columns: skip whatever comes before the joints.
     offset = len(linear[0]) - len(movable)
     columns = [offset + movable.index(client.robot_joint_puids[name]) for name in joint_names]
-    jacobian = np.vstack([np.asarray(linear)[:, columns], np.asarray(angular)[:, columns]])
+    # ! PyBullet gives a fixed-base robot's Jacobian in the axes of its base, not the world's: turn both halves. Without
+    #   it Newton's error shrinks only by 2 sin(heading / 2) per step, and grows once the base is turned past 60 degrees.
+    base = np.array(pybullet.getMatrixFromQuaternion(
+        pybullet.getBasePositionAndOrientation(body, physicsClientId=cid)[1])).reshape(3, 3)
+    jacobian = np.vstack([base @ np.asarray(linear)[:, columns], base @ np.asarray(angular)[:, columns]])
     rotation = np.array(pybullet.getMatrixFromQuaternion(state[5])).reshape(3, 3)
     return np.asarray(state[4], dtype=float), rotation, jacobian
 

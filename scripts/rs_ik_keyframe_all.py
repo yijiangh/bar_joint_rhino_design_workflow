@@ -394,8 +394,8 @@ def _ask_start_base(n_saved, n_total):
         n_total (int): how many bars are to be solved.
     """
     choice = rs.GetString(
-        f"{n_saved} of {n_total} bar(s) have a base saved. Start from the current base (the search "
-        "looks around it if it fails), or place a new base at the standoff?",
+        f"{n_saved} of {n_total} bar(s) have a base saved. Start from the current base (BaseSearch "
+        "Optimised moves it, Single keeps it), or place a new base at the standoff?",
         "CurrentBase",
         ["CurrentBase", "NewBase"],
     )

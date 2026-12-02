@@ -10,32 +10,32 @@ The search only proposes bases. Every proposal is accepted or rejected by the fu
 
 ## 1. Order of events
 
-1. Solve the IK chain at the **seed** (the picked or placed base). Success ends here; the search never runs.
-2. **Descent from the seed** (section 5). If it moves the base, that is proposal 1; solve the chain there.
-3. Only now the **ground grid** is computed (section 4): every cell within the search radius, at its cheapest
-   allowed heading, sorted by arm cost. Closed form, no planner, a few milliseconds.
-4. **Walk the sorted cells**, cheapest first (pass 1). Per cell, one collision check with the arms at home, at its
-   cheapest heading:
-   - collides: skip it (red circle) and keep the cells within 75 mm out of this pass;
-   - free: run a descent from it, propose the result, solve the chain there.
-5. If the chain fails again, continue the walk from where it stopped, skipping cells near earlier proposals.
-6. **Pass 2**, once pass 1 is used up: walk again over the cells that collided at their cheapest heading, or were
-   kept out beside one that did, and check each at up to 10 of its allowed headings (`HEADINGS_PER_CELL`), cheapest
-   first and at least 20 degrees apart. The first clear heading starts a descent and a proposal, as in pass 1.
-   A robot that collides facing one way often stands clear turned, but such a base is a worse one: the chain fails
-   there more often. So these cells come only after every cell that is clear at its best heading, and do not keep
-   those out with their spacing.
-7. A seed that collides with the arms at home keeps only its neighbours (75 mm) out of pass 1, as any colliding
-   cell. A seed where the chain failed keeps the full spacing (200 mm).
-8. **Near misses.** After each base the chain was tried at, the search asks how near it came (the best chain's
-   smallest distance, from the ranked solve). Within 5 mm of clear (`NEAR_MISS_MM`), the next proposals keep only
-   one grid cell (75 mm) away from it instead of 200 mm: a working base is often a turn or a few cm away. B52:
-   proposal 1 at 0.8 mm, a base 130 mm from it at 14.8 mm, which the 200 mm spacing kept out of the search.
+1. **Pick a start.** The picked or placed base (the **seed**) first. Then the cheapest cell of the ground grid
+   (section 4), at its cheapest heading, that stands clear with the arms at home, has a straight way out, and is not
+   near a base that failed.
+2. **Descend** from it (section 5) in the simplified cost: arm extension, clearance, way out.
+3. **Try the arms** at the base it ends at: every IK branch, the one with the most clearance.
+4. **Resolve collisions.** When the best branch keeps less than 1 mm, or overlaps by up to 10 mm
+   (`BASE_NUDGE_FROM_OVERLAP_M`), the base moves as ResolveCollision moves it, until everything keeps 1 mm.
+   PostOptimize then goes on for 50 mm of room around Cindy's body.
+5. **It works: done. It fails: remember this base** and go to 1.
 
-Nothing is random. The next start is the cheapest unused cell, not a random location.
+The arms are tried at descended bases only, not at the seed as it is. A user who wants their own base takes
+`BaseSearch = Single`: that base is checked and not moved.
 
-Limits: 10 proposals (`MAX_PROPOSALS`), 300 grid-cell checks per pass (`MAX_CHECKS`; the descents' own checks
-come on top; in pass 2 a cell costs up to 10 checks).
+**Near a failed base** means within 200 mm of it (`SPACING_MM`) and turned less than 45 degrees from it: bases are
+points in $(x, y, \psi)$, and turned further a base is another one for the arms. Starts and descents both keep off it,
+or every start nearby would slide to the same low point: the cost does not know why the arms failed. Where a descent
+started is not kept out, because the arms were never tried there. Closer than 200 mm the search circles one bad spot:
+seven hard bars (B35, B39, B40, B44, B50, B52, B169) took 44 tries at 50 mm, 24 at 100 and 20 at 200, and B52 failed at
+50 and 100.
+
+When the cells are used up at their cheapest heading, they are walked once more at up to 10 of their allowed headings
+(`HEADINGS_PER_CELL`), cheapest first and at least 20 degrees apart. Cells that collide keep their neighbours (75 mm,
+10 degrees) from being asked too; that only saves checks.
+
+Nothing is random. Limits: 20 bases tried (`MAX_PROPOSALS`), 300 cells checked per walk (`MAX_CHECKS`; the descents'
+own checks come on top).
 
 ## 2. Geometry of one arm and one target
 
@@ -105,17 +105,20 @@ $$
 C = k \left(1 - \frac{\min(\delta, \delta_0)}{\delta_0}\right)^2 .
 $$
 
-**Room to drive in** (`drive_cost`). The robot drives to its base straight, forward or backward. With the arms at
-home, it is moved $s = 100$ mm forward and $s$ backward along its heading (`IK_BASE_SEARCH_DRIVE_MM`). Each way costs
-as $C$ at the moved pose, with weight $k_d = 0.25$ (`IK_BASE_SEARCH_DRIVE_WEIGHT`), and $k_d$ where the moved robot
-collides. One free way is enough, so the cheaper way counts:
+**The way out.** The robot drives in straight, backward or forward, and back out the same way. One free side is
+enough.
 
-$$
-D = \min\big(C_{k_d}(\delta_{+s}),\ C_{k_d}(\delta_{-s})\big).
-$$
+- **The requirement** (`drives_out`), once per base before it is proposed, and again by the solve: with the arms at
+  home it is checked every 100 mm along its heading up to 1000 mm (`IK_BASE_SEARCH_DRIVE_MM`; 0 = off), backward, then
+  forward. No base is moved to one without it by the solve or PostOptimize. With `BaseSearch = Single` and in
+  ResolveCollision, where the user decides, it is only a warning.
+- **While searching** (`looks_out`), for every start and every step of a descent: one check 500 mm backward, and one
+  forward if that hits. Neither free costs $D = 10$, more than any usable base, so a descent does not leave the bases
+  with a way out. The robot's body is longer than 500 mm, so what stands in between is touched by its start or its end;
+  only the stowed arms can pass something (12 of 320 ways called free, around five bars).
 
-Two planner calls per base costed (the seed, each grid cell a descent starts from, every descent step). It is a
-cost, not a rule: a base with no room either way is still proposed when nothing better is found.
+The check runs in the scene after the bar is placed (the way out), not in the one she arrives in. 1000 mm, not 500: of
+308 ways free for 500 mm, 59 were blocked before 1000.
 
 **Total**: $J = E + C + D$. A base that cannot be used gets $J = 1000$ (section 5).
 
@@ -141,7 +144,7 @@ Each evaluation, in order (the first that applies returns 1000 and stops):
 | Rule | Cost of checking | Trace mark |
 |---|---|---|
 | more than 1000 mm from the seed in plan | none | none |
-| within 200 mm of an earlier proposal (not for the seed's descent) | none | none |
+| within 200 mm of a failed base and turned less than 45 degrees from it | none | none |
 | turned more than 90 degrees from the seed's heading | none | none |
 | off the ground (the ground point is more than 1 mm away in plan) | snap to ground | none |
 | a target out of reach (section 3) | closed form | none |

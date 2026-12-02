@@ -297,7 +297,8 @@ def raise_clearance(evaluate: Callable[[np.ndarray], Trial], *, need: float, aim
     than the distances gave, "stalled" (a kink where the nearest pair switches, or noise).
 
     Args:
-        evaluate: u -> `Trial`. It must depend on u alone: it is called at probes and trials in any order.
+        evaluate: u -> `Trial`. It must depend on u alone: it is called at probes and trials in any order. With a
+            method ``many`` (a list of u -> their trials, `ChainProbe.many`), the forward probes are asked for at once.
         need: The clearance to reach, metres.
         aim: The clearance a step aims for, metres (above `need`, so that a step lands inside, not on the edge).
         band: `evaluate` lists no pair farther than this, metres (`band_for(aim)`); a pair not listed counts as
@@ -314,6 +315,7 @@ def raise_clearance(evaluate: Callable[[np.ndarray], Trial], *, need: float, aim
     """
     step, radius = STEP_M, RADIUS_M
     calls = [0]
+    many = getattr(evaluate, "many", None) or (lambda points: [evaluate(at) for at in points])
 
     def counted(at):
         calls[0] += 1
@@ -354,11 +356,13 @@ def raise_clearance(evaluate: Callable[[np.ndarray], Trial], *, need: float, aim
         if model is None:
             # * Gradients by forward differences; backward where forward is refused; fixed where both are.
             free, probes, probe_refusal = np.ones(3, dtype=bool), [], ("", "")
+            ahead = many([u + step * axis for axis in np.eye(3)])
+            calls[0] += 3
             for j in range(3):
                 for sign in (1.0, -1.0):
                     at = u.copy()
                     at[j] += sign * step
-                    probe = counted(at)
+                    probe = ahead[j] if sign > 0.0 else counted(at)
                     if probe.allowed:
                         if value(probe) >= need and kept(probe):
                             return Outcome("clear", at, probe, steps + 1)
@@ -675,27 +679,24 @@ def branch_pairs(planner, movement, base_mm, groups: Tuple[str, str]) -> dict:
         dict: {"branch_counts": {"left": n, "right": m}, "candidates": [{"joints": {...}}, ...]}, every left branch
         with every right one.
     """
-    from compas_fab.robots import RobotCellState  # noqa: PLC0415
     from husky_assembly_tamp.keyframe import config as tamp_config  # noqa: PLC0415
-    from husky_assembly_tamp.keyframe import dual_arm_ik  # noqa: PLC0415
-    from husky_assembly_tamp.keyframe.ik_keyframe import frame_to_mm4  # noqa: PLC0415
+    from husky_assembly_tamp.keyframe import dual_arm_ik, ssik_client  # noqa: PLC0415
+    from core import process_planning  # noqa: PLC0415
 
-    # * tamp's ssik query reads the arms' base links from a state pushed into PyBullet: the movement's state at this
-    #   base. Its bodies and tools are shared, not copied (read-only here; the base frame is a new one).
-    start = movement.start_state
-    configuration = start.robot_configuration or planner.client.robot_cell.default_cell_state().robot_configuration
-    seed = RobotCellState(robot_configuration=configuration.copy(), tool_states=start.tool_states,
-                          rigid_body_states=start.rigid_body_states)
-    dual_arm_ik.apply_base_frame_mm(seed, base_mm)
-    targets = movement.target_ee_frames
-    # ? tamp's own ssik query (private): the same branches its solver and enumerator see.
-    branches, _names, _targets = dual_arm_ik._ssik_branch_data(
-        planner, seed, base_mm, frame_to_mm4(targets["left"]), frame_to_mm4(targets["right"]),
-        tamp_config.IK_TOLERANCE_POSITION, tamp_config.IK_TOLERANCE_ORIENTATION, tuple(groups))
-    joints = {side: [dict(zip(found.joint_names, (float(v) for v in found.joint_values))) for found in configurations]
-              for side, configurations in branches.items()}
+    # * ssik wants each target in its arm's base link frame, and that depends on the base alone: stand the robot there
+    #   and read the two links. The query itself is tamp's (`dual_arm_ik._ssik_branch_data`), which pushes a whole
+    #   state into PyBullet first.
+    process_planning.set_base(planner.client, base_mm)
+    joints = {}
+    for side, group in zip(("left", "right"), groups):
+        arm_base = dual_arm_ik.frame_to_m_matrix(
+            dual_arm_ik._link_world_frame_m(planner, tamp_config.SSIK_ARM_BUILD[side][0]))
+        target = np.linalg.inv(arm_base) @ dual_arm_ik.frame_to_m_matrix(movement.target_ee_frames[side])
+        names = list(planner.client.robot_cell.zero_configuration(group).joint_names)
+        joints[side] = [dict(zip(names, (float(v) for v in values)))
+                        for values in ssik_client.solve(side, target, max_solutions=8)]
     candidates = [{"joints": {**left, **right}} for left in joints["left"] for right in joints["right"]]
-    return {"branch_counts": {side: len(found) for side, found in branches.items()}, "candidates": candidates}
+    return {"branch_counts": {side: len(found) for side, found in joints.items()}, "candidates": candidates}
 
 
 def _candidate_joints(candidate) -> Dict[str, float]:
@@ -825,13 +826,41 @@ def chain_table(planner, store: dict, robot_id: str, movements: Mapping[str, obj
 
 # --- --- --- --- --- FOLLOWING THE CHAIN AS THE BASE MOVES --- --- --- --- ---
 
+class FollowedPoses:
+    """`Trial.data` of a `ChainProbe`: the base and the arms' joints at each pose, and their compas_fab states.
+
+    Attributes:
+        frame: The base frame (4, 4), mm.
+        joints: Role -> both arms' 12 joints, {name: radians}.
+        states: Role -> the pose as a compas_fab state, for tamp, compas_fab's checks, the preview and what is saved.
+            Built when first asked for: each is a copy of the whole scene, and most trials are only measured.
+    """
+
+    def __init__(self, movements, chain: Chain, frame, joints: Mapping[str, Mapping[str, float]]):
+        self._movements, self._chain = movements, chain
+        self.frame, self.joints = frame, dict(joints)
+        self._states = None
+
+    @property
+    def states(self) -> Dict[str, object]:
+        if self._states is None:
+            self._states = {}
+            for role, joints in self.joints.items():
+                state = chain_state(self._movements, self._chain, role, self.frame)
+                for name, value in joints.items():
+                    state.robot_configuration[name] = value
+                self._states[role] = state
+        return self._states
+
+
 class ChainProbe:
     """`evaluate` for `raise_clearance`: one chain's three poses at a nudged base.
 
     Each pose's joints come from Newton's method (`follow_arm`), always started from the chain's joints at the seed
-    base, so a trial depends on `u` alone. Each pose's distances come from its own scene, synced with the robot at
-    the trial base (the core's rule: build a check after each sync). The bounds, the ground and the home check come
-    first: a trial that fails them is refused before any IK.
+    base, so a trial depends on `u` alone. Each pose's distances come from its own scene (`process_planning.PoseWorld`):
+    synced once, then only the robot's base and joints are set. `many` goes pose by pose through all its bases, so it
+    syncs each pose once; asking for one base at a time syncs each pose each time. The bounds, the ground and the home
+    check come first: a trial that fails them is refused before any IK.
     """
 
     def __init__(self, planner, store: dict, robot_id: str, movements, scenes, chain: Chain, seed_mm, *,
@@ -855,13 +884,13 @@ class ChainProbe:
         """
         from core import process_planning  # noqa: PLC0415
 
-        self._planner, self._store, self._robot_id = planner, store, robot_id
-        self._movements, self._scenes, self._chain = movements, scenes, chain
+        self._planner = planner
+        self._movements, self._chain = movements, chain
+        self._worlds = {role: process_planning.PoseWorld(store, scenes[role], robot_id, log=log) for role in ROLES}
         self.seed_mm = np.asarray(seed_mm, dtype=float)
-        self._snap, self._home, self._depends, self._groups = snap, home_check, depends, groups
+        self._snap, self._home, self._depends = snap, home_check, depends
         self.band, self.max_mm, self.max_deg = float(band), float(max_mm), float(max_deg)
         self._branch = float(np.radians(branch_deg))
-        self._log, self._planning = log, process_planning
         targets = [np.asarray(frame.point, dtype=float) * 1000.0 for role in ROLES
                    for frame in movements[role].target_ee_frames.values()]
         self.centre_mm, self.rho_m = turn_centre(self.seed_mm, targets)
@@ -872,8 +901,10 @@ class ChainProbe:
         self._limits = {side: ([model.get_joint_by_name(n).limit.lower for n in names],
                                [model.get_joint_by_name(n).limit.upper for n in names])
                         for side, names in self._names.items()}
-        self._seeds = {role: {side: group_values(chain_state(movements, chain, role, self.seed_mm), group, rcell)
-                              for side, group in sides} for role in ROLES}
+        joints = {role: dict(zip(chain.configurations[role].joint_names, chain.configurations[role].joint_values))
+                  for role in ROLES}
+        self._seeds = {role: {side: [float(joints[role][name]) for name in names] for side, names in self._names.items()}
+                       for role in ROLES}
         self._ends = {side: rcell.get_end_effector_link_name(group) for side, group in sides}
         self._dets = {role: {side: arm_jacobian_det(planner.client, self._names[side], self._ends[side],
                                                     self._seeds[role][side]) for side in self._names}
@@ -889,8 +920,31 @@ class ChainProbe:
         return float(np.linalg.norm(frame[:3, 3] - self.seed_mm[:3, 3])), float(np.degrees(u[2] / self.rho_m))
 
     def __call__(self, u) -> Trial:
-        u = np.asarray(u, dtype=float)
-        frame = self.frame(u)
+        return self.many([u])[0]
+
+    def many(self, points) -> List[Trial]:
+        """The trials at many nudges, as one call each would give, measured pose by pose (one sync per pose)."""
+        frames = [self.frame(u) for u in points]
+        trials: List[Optional[Trial]] = [self._refused(u, frame) for u, frame in zip(points, frames)]
+        joints: List[Dict[str, Dict[str, float]]] = [{} for _ in frames]
+        found: List[Dict[Tuple[str, str, str], float]] = [{} for _ in frames]
+        for role in ROLES:
+            for i, frame in enumerate(frames):
+                if trials[i] is not None:
+                    continue
+                followed, trials[i] = self._follow(role, frame)
+                if trials[i] is not None:
+                    continue
+                joints[i][role] = followed
+                for (a, b), distance in self._worlds[role].distances(frame, followed, self.band).items():
+                    if self._depends(a, b):
+                        found[i][(role, a, b)] = float(distance)
+        return [trial or Trial(True, distances=found[i], data=FollowedPoses(self._movements, self._chain, frames[i],
+                                                                            joints[i]))
+                for i, trial in enumerate(trials)]
+
+    def _refused(self, u, frame) -> Optional[Trial]:
+        """Why a base is refused before any IK (the bounds, the ground, the arms at home), or None."""
         moved_mm, turned_deg = self.moved(u)
         if moved_mm > self.max_mm or abs(turned_deg) > self.max_deg:
             return Trial(False, "bound")
@@ -902,33 +956,26 @@ class ChainProbe:
             return Trial(False, "ground")
         if self._home(frame) is None:
             return Trial(False, "home")
-        rcell = self._planner.client.robot_cell
-        states, found = {}, {}
-        for role in ROLES:
-            movement = self._movements[role]
-            state = chain_state(self._movements, self._chain, role, frame)
-            self._planner.set_robot_cell_state(state)  # ? the base where Newton's method needs it
-            for side, group in zip(("left", "right"), self._groups):
-                followed = follow_arm(self._planner.client, self._names[side], self._ends[side],
-                                      self._seeds[role][side], movement.target_ee_frames[side])
-                if followed is None:
-                    return Trial(False, "reach", f"the {side} arm at {POSES[role]}")
-                values, det = followed
-                arm = rcell.zero_configuration(group)
-                by_name = dict(zip(self._names[side], values))
-                arm.joint_values = [by_name[name] for name in arm.joint_names]
-                state.robot_configuration.merge(arm)
-                change = branch_change(values, self._seeds[role][side], *self._limits[side], self._branch,
-                                       det, self._dets[role][side])
-                if change:
-                    return Trial(False, "branch", f"the {side} arm's {change} at {POSES[role]}")
-            states[role] = state
-            scene = self._planning.state_scene(self._scenes[role], self._robot_id, state)
-            for (a, b), distance in self._planning.pose_distances(self._store, scene, self._robot_id, self.band,
-                                                                  log=self._log).items():
-                if self._depends(a, b):
-                    found[(role, a, b)] = float(distance)
-        return Trial(True, distances=found, data=SimpleNamespace(frame=frame, states=states))
+        return None
+
+    def _follow(self, role: str, frame) -> Tuple[Dict[str, float], Optional[Trial]]:
+        """Both arms' joints on their targets at a pose and base, on the chain's branch; else ({}, why refused)."""
+        from core import process_planning  # noqa: PLC0415
+
+        client = self._worlds[role].ready(self.band)
+        process_planning.set_base(client, frame)  # ? where Newton's method needs it
+        joints: Dict[str, float] = {}
+        for side, names in self._names.items():
+            seed = self._seeds[role][side]
+            followed = follow_arm(client, names, self._ends[side], seed, self._movements[role].target_ee_frames[side])
+            if followed is None:
+                return {}, Trial(False, "reach", f"the {side} arm at {POSES[role]}")
+            values, det = followed
+            change = branch_change(values, seed, *self._limits[side], self._branch, det, self._dets[role][side])
+            if change:
+                return {}, Trial(False, "branch", f"the {side} arm's {change} at {POSES[role]}")
+            joints.update(zip(names, (float(value) for value in values)))
+        return joints, None
 
 
 # --- --- --- --- --- THE FINAL CHECK --- --- --- --- ---

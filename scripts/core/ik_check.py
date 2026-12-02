@@ -468,7 +468,7 @@ def base_tolerance_of(process, store: dict, bar_id: str, base_mm, log=print) -> 
     band = clearance + 0.005  # pairs farther than this are not listed (they count as `band`)
     forward_mm, sideways_mm, turn_deg = (float(value) for value in config.BASE_TOLERANCE_SIGMA)
     sigma = (forward_mm, sideways_mm, float(np.radians(turn_deg)))
-    last_failed = [None]  # the last failing check is always the failing base `certify` reports
+    failed = {}  # base frame -> its trial, of every base that failed
     with mirror.lend() as planner:
         rcell = planner.client.robot_cell
         groups = dual_arm_ik.resolve_arm_groups(rcell)
@@ -481,21 +481,20 @@ def base_tolerance_of(process, store: dict, bar_id: str, base_mm, log=print) -> 
             depends=moving.depends, groups=groups, band=band, max_mm=np.inf, max_deg=np.inf,
             branch_deg=float(config.BASE_NUDGE_MAX_BRANCH_DEG), log=log)
 
-        def check(frame) -> bool:
-            trial = probe(base_nudge.nudge_of(seed, frame, probe.centre_mm, probe.rho_m))
-            if trial.allowed and trial.lowest(band) >= clearance:
-                return True
-            last_failed[0] = trial
-            return False
+        def check_many(frames) -> list:
+            trials = probe.many([base_nudge.nudge_of(seed, frame, probe.centre_mm, probe.rho_m) for frame in frames])
+            passed = [trial.allowed and trial.lowest(band) >= clearance for trial in trials]
+            failed.update((frame.tobytes(), trial) for frame, trial, ok in zip(frames, trials, passed) if not ok)
+            return passed
 
-        result = base_tolerance.certify(seed, check, sigma=sigma)
+        result = base_tolerance.certify(seed, check_many, sigma=sigma)
     why = ""
-    if result.failing is not None and last_failed[0] is not None:
+    if result.failing is not None:
         # * Where the failing base stands from the saved one, in the base's own axes, so it can be checked by hand.
         local = np.linalg.solve(seed, np.asarray(result.failing, dtype=float))
         turn_deg = float(np.degrees(np.arctan2(local[1, 0], local[0, 0])))
         why = (f"at {local[0, 3]:+.0f} mm forward, {local[1, 3]:+.0f} mm left, turned {turn_deg:+.1f} deg: "
-               + _failure_words(last_failed[0], band))
+               + _failure_words(failed[result.failing.tobytes()], band))
     return result, sigma, why
 
 

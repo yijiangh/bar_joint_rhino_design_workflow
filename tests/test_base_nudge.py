@@ -522,3 +522,71 @@ def test_an_arm_is_followed_at_any_heading_of_the_base(setup):
             found = base_nudge.follow_arm(at.planner.client, names, end, seed, target)
             assert found is not None, degrees
             assert np.allclose(found[0], wanted, atol=1e-4), degrees
+
+
+def test_many_bases_are_measured_as_the_core_would_with_a_full_sync_each(setup):
+    """`ChainProbe.many` syncs each pose once and moves only the robot; the distances are the core's for each base."""
+    from core import process_planning
+    from core.process_display import place
+    from scaffolding_assembly_core.geometry import Pose
+
+    process = _with_crate(setup)
+    store = setup[1]
+    with _reach_chain(setup, process) as at:
+        probe = _probe(at, at.band)
+        points = [np.zeros(3), np.array([0.004, 0.0, 0.0]), np.array([-0.003, 0.005, 0.002]), np.array([9.0, 0.0, 0.0])]
+        trials = probe.many(points)
+        assert [trial.why for trial in trials] == ["", "", "", "bound"]
+        assert [world.syncs for world in probe._worlds.values()] == [1, 1, 1]
+        for u, trial in zip(points[:3], trials):
+            frame = probe.frame(u)
+            base = frame.copy()
+            base[:3, 3] /= 1000.0
+            expected = {}
+            for role in base_nudge.ROLES:
+                scene = at.scenes[role].copy()
+                place(scene, "robots/cindy", Pose.from_matrix(base), trial.data.joints[role])
+                expected.update({(role, a, b): d for (a, b), d in process_planning.pose_distances(
+                    store, scene, "robots/cindy", at.band).items() if at.moving.depends(a, b)})
+            assert trial.distances and set(trial.distances) == set(expected)
+            assert max(abs(trial.distances[key] - expected[key]) for key in expected) < 1e-6
+            # * Alone, after the syncs above used the same planning world: it notices and syncs its scenes again.
+            alone = probe(u)
+            assert set(alone.distances) == set(expected)
+            assert max(abs(alone.distances[key] - expected[key]) for key in expected) < 1e-6
+            # * The compas_fab states, built on demand, are those poses.
+            state = trial.data.states["M2"]
+            assert state.robot_base_frame is not None
+            assert all(abs(state.robot_configuration[name] - value) < 1e-12
+                       for name, value in trial.data.joints["M2"].items())
+
+
+def test_the_base_searchs_home_check_is_compas_fabs_for_the_whole_state_at_each_base(setup):
+    """`HomeCheck` writes the scene once and moves the robot: same verdicts as compas_fab's check of the full state."""
+    from compas_fab.backends import CollisionCheckError
+    from husky_assembly_tamp.keyframe.dual_arm_ik import apply_base_frame_mm
+    from core import base_search
+
+    process = _with_box_behind(setup, 0.020)
+    with _reach_chain(setup, process) as at:
+        check = base_search.HomeCheck(at.planner, at.movements, 0.0, log=lambda line: None)
+        verdicts = []
+        for n, (x, y, degrees) in enumerate([(0, 0, 0), (-60, 0, 0), (-400, 0, 0), (300, 100, 90), (-300, 50, 178)]):
+            angle = np.radians(degrees)
+            frame = np.eye(4)
+            frame[:2, :2] = [[np.cos(angle), -np.sin(angle)], [np.sin(angle), np.cos(angle)]]
+            frame[:2, 3] = (x, y)
+            clear = check(frame) is not None
+            state = at.movements["M4"].start_state.copy()
+            state.robot_configuration = at.movements["M4"].target_configuration.copy()
+            apply_base_frame_mm(state, frame)
+            if n % 2:
+                assert (check(frame) is not None) == clear  # ? the world still as it wrote it
+            try:
+                at.planner.check_collision(state, {"full_report": False, "verbose": False})
+                expected = True
+            except CollisionCheckError:
+                expected = False
+            assert clear == expected, (x, y, degrees)
+            verdicts.append(clear)
+        assert True in verdicts and False in verdicts

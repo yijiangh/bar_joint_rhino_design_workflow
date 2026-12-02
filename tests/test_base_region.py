@@ -161,7 +161,9 @@ def test_base_search_proposes_usable_bases_apart_from_each_other(reach):
         cost(frame)
         assert np.hypot(*(frame[:2, 3] - seed[:2, 3])) <= 600.0 + 1e-6
         assert abs((frame_yaw(frame) - 0.2 + np.pi) % (2.0 * np.pi) - np.pi) <= np.pi / 2.0 + 1e-9
-    apart = [np.hypot(*(a[:2, 3] - b[:2, 3])) for i, a in enumerate(near) for b in near[:i]]
+    # The spacing holds between bases that face a similar way (within 45 degrees).
+    apart = [np.hypot(*(a[:2, 3] - b[:2, 3])) for i, a in enumerate(near) for b in near[:i]
+             if abs((frame_yaw(a) - frame_yaw(b) + np.pi) % (2.0 * np.pi) - np.pi) < np.pi / 4.0]
     assert min(apart) >= 200.0 - 1e-6
 
 

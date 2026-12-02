@@ -109,67 +109,82 @@ def test_cells_clear_only_turned_come_after_the_cells_clear_at_their_best_headin
         return None if first or abs(asked[spot] - _facing_deg(frame)) < 1e-6 else 1.0
 
     lines = []
-    search = base_search.proposals([GROUND], LIMITS, check, _snap, seed_frame_mm=_seed(-750.0, 100.0),
-                                   log=lines.append, headings_per_cell=6,
-                                   **dict(SETTINGS, refine_evals=0))
-    found = list(search)
+    found = list(base_search.proposals([GROUND], LIMITS, check, _snap, seed_frame_mm=_seed(-750.0, 100.0),
+                                       log=lines.append, headings_per_cell=6,
+                                       **dict(SETTINGS, refine_evals=0, spacing_mm=200.0)))
+    # Each proposal's line says whether its cell was taken turned, in the order they were proposed.
+    turned = [", turned (" in line for line in lines if "base_search: proposal" in line]
     pocket = [frame[0, 3] < -300.0 for frame in found]
-    assert any(pocket) and not all(pocket)
-    assert pocket == sorted(pocket)               # every clear-at-best cell first, then the turned ones
-    assert any("collided there turned" in line for line in lines)
+    assert len(turned) == len(pocket) and any(pocket) and not all(pocket)
+    assert turned == sorted(turned)               # every cell at its best heading first, then the turned ones
+    assert all(late for late, inside in zip(turned, pocket) if inside)
 
 
-def test_a_near_miss_lets_the_next_proposals_come_close():
-    """Without feedback every later proposal keeps the spacing; after near misses they may come within it."""
+def test_a_failed_base_is_kept_clear_of_in_position_and_heading():
     from core import base_search
 
-    def gaps(missed_by):
+    for spacing in (50.0, 200.0):
         search = base_search.proposals([GROUND], LIMITS, lambda frame: 1.0, _snap, seed_frame_mm=_seed(-750.0, 100.0),
-                                       log=lambda line: None, missed_by=missed_by, **SETTINGS)
-        found = [frame[:2, 3] for _, frame in zip(range(8), search)]
-        return min(np.hypot(*(a - b)) for i, a in enumerate(found) for b in found[:i])
-
-    assert gaps(None) >= 200.0 - 1e-6
-    assert gaps(lambda frame: -0.001) < 200.0          # missed by 1 mm: look close around it
-    assert gaps(lambda frame: -0.050) >= 200.0 - 1e-6  # missed by 50 mm: not a near miss
+                                       log=lambda line: None, **dict(SETTINGS, spacing_mm=spacing))
+        found = [frame for _, frame in zip(range(8), search)]
+        alike = [np.hypot(*(a[:2, 3] - b[:2, 3])) for i, a in enumerate(found) for b in found[:i]
+                 if abs((_facing_deg(a) - _facing_deg(b) + 180.0) % 360.0 - 180.0) < 45.0 - 1e-6]
+        assert len(found) == 8 and min(alike) >= spacing - 1e-6
 
 
-def test_drive_cost_takes_the_freer_way_forward_or_backward():
-    """A wall 50 mm behind the robot: backward is blocked, forward is free, so the room to drive in costs nothing."""
+def _walls(behind_mm, ahead_mm):
+    """Free along x until a wall behind (-x) or ahead (+x)."""
+    return lambda frame: -behind_mm <= frame[0, 3] <= ahead_mm
+
+
+def test_one_free_side_is_a_way_out():
     from core import base_search
 
-    def wall_behind(frame):          # clearance in metres; None where it collides
-        return None if frame[0, 3] < -50.0 else 1.0
-
-    def walls_both(frame):
-        return None if abs(frame[0, 3]) > 50.0 else 1.0
-
-    def tight_ahead(frame):          # forward collides, backward 0.1 m clear
-        return None if frame[0, 3] > 50.0 else 0.1
-
-    base = np.eye(4)                 # heading +x
-    assert base_search.drive_cost(base, wall_behind, 0.3, 0.25, 100.0) == 0.0
-    assert base_search.drive_cost(base, walls_both, 0.3, 0.25, 100.0) == 0.25
-    expected = float(base_search.crowding(0.1, 0.3, 0.25))
-    assert abs(base_search.drive_cost(base, tight_ahead, 0.3, 0.25, 100.0) - expected) < 1e-12
+    base = np.eye(4)  # heading +x
+    assert base_search.drives_out(base, _walls(1000.0, 50.0), 1000.0)
+    assert base_search.drives_out(base, _walls(50.0, 1000.0), 1000.0)
+    assert not base_search.drives_out(base, _walls(200.0, 50.0), 1000.0)    # B172: 200 mm behind, 50 ahead
+    assert base_search.drives_out(base, _walls(0.0, 0.0), 0.0)              # off
 
 
-def test_the_search_asks_for_the_drive_poses_of_every_base_it_costs():
-    """With the drive cost on, every base the search costs is also checked moved 100 mm forward and backward."""
+def test_a_thing_in_the_way_is_not_jumped():
+    """Free 500 mm away, blocked before: the search's one check passes it, the requirement does not."""
+    from core import base_search
+
+    def free(frame):
+        return not 150.0 < abs(frame[0, 3]) < 300.0
+
+    assert base_search.looks_out(np.eye(4), free, 1000.0)
+    assert not base_search.drives_out(np.eye(4), free, 1000.0)
+
+
+def test_one_look_either_way_is_enough_while_searching():
     from core import base_search
 
     asked = []
+    assert base_search.looks_out(np.eye(4), lambda frame: asked.append(frame[0, 3]) or True, 1000.0)
+    assert asked == [-500.0]
+    assert base_search.looks_out(np.eye(4), _walls(50.0, 600.0), 1000.0)
+    assert not base_search.looks_out(np.eye(4), _walls(200.0, 50.0), 1000.0)
 
-    def check(frame):
-        asked.append(np.array(frame))
-        return 1.0
 
-    first = next(base_search.proposals([GROUND], LIMITS, check, _snap, seed_frame_mm=_seed(-750.0, 100.0),
-                                       log=lambda line: None, drive_mm=100.0, drive_weight=0.25,
-                                       **dict(SETTINGS, refine_evals=0)))
-    assert first is not None
-    bases = [f for f in asked if not any(np.allclose(f[:3, 3], g[:3, 3] + s * 100.0 * g[:3, 0])
-                                         for g in asked for s in (1.0, -1.0))]
-    for base in bases:
-        for sign in (1.0, -1.0):
-            assert any(np.allclose(f[:3, 3], base[:3, 3] + sign * 100.0 * base[:3, 0]) for f in asked)
+def test_only_bases_with_a_way_out_are_proposed():
+    """The way out is free only from bases that face at least 40 degrees away from +x."""
+    from core import base_search
+
+    search = base_search.proposals([GROUND], LIMITS, lambda frame: 1.0, _snap, seed_frame_mm=_seed(-750.0, 100.0),
+                                   free=lambda frame: abs(_facing_deg(frame)) >= 40.0, log=lambda line: None,
+                                   drive_mm=1000.0, headings_per_cell=6, **SETTINGS)
+    found = [frame for _, frame in zip(range(4), search)]
+    assert len(found) == 4 and all(abs(_facing_deg(frame)) >= 40.0 - 1e-6 for frame in found)
+
+
+def test_keep_out_regions_are_in_position_and_heading():
+    from core import base_search
+
+    regions = base_search._Regions()
+    assert not regions.holds(0.0, 0.0, 0.0)
+    regions.add(0.0, 0.0, 200.0, 0.0, np.radians(45.0))
+    assert regions.holds(60.0, 0.0, np.radians(20.0))
+    assert not regions.holds(60.0, 0.0, np.radians(90.0))
+    assert not regions.holds(250.0, 0.0, 0.0)

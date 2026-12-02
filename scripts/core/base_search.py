@@ -6,16 +6,15 @@ where it collides there is ruled out: the robot returns to home at this same bas
 
 `proposals` yields bases around the base the user picked (the seed), which carries what the cost does not know: the
 side of the bar to stand on, and the heading the left / right tools were assigned from. So the search stays within a
-radius of the seed and within an angle of its heading:
+radius of the seed and within an angle of its heading. One loop:
 
-1. Descend from the seed itself: a short derivative-free descent on (x, y, heading) of the full cost.
-2. The arm cost of every ground grid cell in the radius at its best allowed heading: closed form, no planner.
-3. Walk those cells from the cheapest and ask `HomeCheck` (one planner call each) until one does not collide,
-   descend from there, and yield the result. Each cell is checked at its cheapest heading only.
-4. Once every cell is used up that way, walk again over the cells that collided (or were passed over beside one that
-   did) and check each at a few more of its allowed headings, cheapest first, 20 degrees apart: a robot that collides
-   facing one way often stands clear turned 45 degrees, but such a base is worse, so it comes after all the others.
-5. Asked again (the IK chain failed there), carry on where the walk stopped, away from the bases already given.
+1. Pick a start: the seed first, then the cheapest ground cell not near a base that failed. A cell's arm cost is closed
+   form; it must stand clear with the arms at home and have a straight way out (`drives_out`).
+2. Descend from it: a short derivative-free descent on (x, y, heading) of the full cost, and yield the result.
+3. The caller tries the arms there. Asked again, they failed: remember that base, and go to 1.
+
+The cells are walked twice, first each at its cheapest heading, then turned: a robot that collides facing one way often
+stands clear turned, but such a base is worse, so it comes after the others.
 
 Rhino-free (numpy, scipy and the core; `HomeCheck` needs the planner's compas_fab and PyBullet).
 
@@ -36,39 +35,28 @@ from core import base_region
 _RULED_OUT = 1.0e3
 #: A descent step is ruled out when the ground is farther than this from where it asked to stand, in mm.
 OFF_GROUND_MM = 1.0
+#: What a base with no straight way out costs on top: more than any usable base, less than _RULED_OUT.
+NO_WAY_OUT = 10.0
+#: Bases are compared in (x, y, heading): "near" a failed base is near in plan and turned less than this from it. Turned
+#: further, the arms work from another side.
+SIMILAR = np.radians(45.0)
+#: A cell that collides is not asked again for its neighbours (1.5 cells) at headings this near to it.
+SIMILAR_COLLIDING = np.radians(10.0)
+#: The way out while searching: one check this far backward (and forward, if that hits), in mm. The robot's body is
+#: longer than this, so what stands in between is touched by its start or its end; only the stowed arms can pass
+#: something (12 of 320 ways called free, around five bars). A base is checked every DRIVE_STEP_MM before it is proposed.
+DRIVE_LOOK_MM = 500.0
+DRIVE_STEP_MM = 100.0
 #: The other headings a cell is collision-checked at, when its cheapest collides, are at least this far apart.
 HEADING_GAP = np.radians(20.0)
-#: A proposal whose IK chain missed the clearance by less than this (mm; the best chain's smallest distance above
-#: minus this) is a near miss: the next proposals keep only a grid cell away from it, not the full spacing. A working
-#: base is often a turn or a few cm away (B52: 0.8 mm at a proposal, 14.8 mm at a base 130 mm from it).
-NEAR_MISS_MM = 5.0
-
-
-def _shallow_copying(state):
-    """`state` as an object whose `copy()` is shallow: a new state sharing the bodies, tools and configuration.
-
-    compas_fab's `set_robot_cell_state` deep-copies the state it is given on every call, to keep it as the client's
-    `robot_cell_state` (read only: CC.2 to CC.5 read flags and touch lists from it). For `HomeCheck` that was 85% of
-    a check (about 85 ms of 100: the whole scene, every call). Only the base frame changes between its checks, and
-    `apply_base_frame_mm` replaces it rather than changing it, so a shallow snapshot stays right.
-    ! The state must not be changed in place after a check (only its `robot_base_frame` replaced).
-    """
-    class ShallowCopying(type(state)):
-        def copy(self, cls=None, copy_guid=False):
-            twin = object.__new__(type(self))
-            twin.__dict__.update(self.__dict__)
-            return twin
-
-    quick = object.__new__(ShallowCopying)
-    quick.__dict__.update(state.__dict__)
-    return quick
 
 
 class HomeCheck:
     """The robot at a base with its arms at home: does it collide with the scene, and how near is it?
 
     Uses the planner's own check on the retreat scene (the new bar in place and let go), so it sees what the IK
-    solve will see.
+    solve will see. The scene is written to PyBullet once; per base only the robot and its tools are moved there. When
+    something else has used the planning world since (an IK solve between two proposals), it is written again.
 
     Attributes:
         available (bool): False when the process has no home configuration: every base then passes, unmeasured.
@@ -90,9 +78,10 @@ class HomeCheck:
         self._self_checked = False
         self._always_collides = False
         if self.available:
-            state = movements["M4"].start_state.copy()
-            state.robot_configuration = home.copy()
-            self._state = _shallow_copying(state)
+            self._state = movements["M4"].start_state.copy()
+            self._state.robot_configuration = home.copy()
+            self._written = None  # compas_fab's state object while the world is as `_stand_at` wrote it
+            self._carried = []  # (PyBullet body, its pose in the robot's base) of the tools, the arms at home
             self._link_names = {index: name for name, index in planner.client.robot_link_puids.items()}
 
     def __call__(self, frame_mm) -> Optional[float]:
@@ -102,13 +91,12 @@ class HomeCheck:
             frame_mm: The base frame (4, 4), translation in mm.
         """
         from compas_fab.backends import CollisionCheckError, PyBulletPlanner  # noqa: PLC0415  (heavy, only needed here)
-        from husky_assembly_tamp.keyframe.dual_arm_ik import apply_base_frame_mm  # noqa: PLC0415
 
         if not self.available:
             return float("nan")
         self.calls += 1
-        quiet = {"full_report": False, "verbose": False}
-        apply_base_frame_mm(self._state, frame_mm)
+        quiet = {"full_report": False, "verbose": False, "_skip_set_robot_cell_state": True}
+        self._stand_at(frame_mm)
         if not self._self_checked:
             # Only the robot's links against each other (compas_fab's step CC.1, about 570 link pairs) are the same
             # wherever the base stands: check that once, and everything else per base.
@@ -132,6 +120,44 @@ class HomeCheck:
         except CollisionCheckError:
             return None
         return self._clearance() if self._near > 0.0 else float("nan")
+
+    def _stand_at(self, frame_mm) -> None:
+        """Put the robot, arms at home, and its tools at a base in PyBullet; write the whole scene first if needed."""
+        import pybullet  # noqa: PLC0415  (only needed here)
+        from husky_assembly_tamp.keyframe.dual_arm_ik import apply_base_frame_mm  # noqa: PLC0415
+        from core import process_planning  # noqa: PLC0415
+
+        client = self._planner.client
+        world = {"physicsClientId": client.client_id}
+        if self._written is None or client.robot_cell_state is not self._written:
+            apply_base_frame_mm(self._state, frame_mm)
+            self._planner.set_robot_cell_state(self._state)
+            self._written = client.robot_cell_state
+            # * The arms stay at home, so what they hold keeps its place in the robot's base.
+            held = [client.tools_puids[name] for name, tool in self._state.tool_states.items()
+                    if tool.attached_to_group is not None and not tool.is_hidden]
+            held += [part for name, body in self._state.rigid_body_states.items()
+                     if (body.attached_to_tool or body.attached_to_link) and not body.is_hidden
+                     for part in client.rigid_bodies_puids.get(name, ())]
+            to_base = pybullet.invertTransform(*pybullet.getBasePositionAndOrientation(client.robot_puid, **world))
+            self._carried = [(part, pybullet.multiplyTransforms(
+                *to_base, *pybullet.getBasePositionAndOrientation(part, **world))) for part in held]
+        home = self._state.robot_configuration
+        for name, value in zip(home.joint_names, home.joint_values):
+            if name in client.robot_joint_puids:
+                pybullet.resetJointState(client.robot_puid, client.robot_joint_puids[name], float(value), **world)
+        process_planning.set_base(client, frame_mm)
+        base = pybullet.getBasePositionAndOrientation(client.robot_puid, **world)
+        for part, offset in self._carried:
+            pybullet.resetBasePositionAndOrientation(part, *pybullet.multiplyTransforms(*base, *offset), **world)
+
+    def free(self, frame_mm) -> bool:
+        """Does the robot stand clear at a base? `__call__` without measuring how clear."""
+        near, self._near = self._near, 0.0
+        try:
+            return self(frame_mm) is not None
+        finally:
+            self._near = near
 
     def _clearance(self) -> float:
         """How near the robot's links are to the scene's standing bodies (the check above left it at the base).
@@ -182,20 +208,26 @@ def crowding(clearance_m, near_m: float, weight: float):
     return weight * short * short
 
 
-def drive_cost(frame_mm, check: Callable, near_m: float, weight: float, drive_mm: float) -> float:
-    """The cost of having no room to drive: the robot (arms at home) moved `drive_mm` forward and backward along its
-    heading, each way costing as `crowding` at the moved pose (`weight` where it collides); the cheaper way counts.
+def _moved(frame_mm, distance_mm: float):
+    """A base moved along its own heading, forward (+) or backward (-)."""
+    moved = np.array(frame_mm, dtype=float)
+    moved[:3, 3] += distance_mm * moved[:3, 0]
+    return moved
 
-    One free way is enough: the robot drives in straight, forward or backward. Two planner checks.
+
+def looks_out(frame_mm, free: Callable, drive_mm: float) -> bool:
+    """Has a base probably a way out? One check `DRIVE_LOOK_MM` away, backward first (the robot faces the bar)."""
+    look = min(DRIVE_LOOK_MM, drive_mm)
+    return drive_mm <= 0.0 or free(_moved(frame_mm, -look)) or free(_moved(frame_mm, look))
+
+
+def drives_out(frame_mm, free: Callable, drive_mm: float) -> bool:
+    """The requirement: can the robot, arms at home, drive `drive_mm` straight backward or forward without a hit?
+
+    Checked every `DRIVE_STEP_MM`. One side is enough: it drives in and back out the same way. 0 = not asked.
     """
-    frame = np.asarray(frame_mm, dtype=float)
-    costs = []
-    for sign in (1.0, -1.0):
-        moved = frame.copy()
-        moved[:3, 3] = frame[:3, 3] + sign * float(drive_mm) * frame[:3, 0]
-        clearance = check(moved)
-        costs.append(float(weight) if clearance is None else float(crowding(clearance, near_m, weight)))
-    return min(costs)
+    distances = np.linspace(0.0, drive_mm, max(1, int(np.ceil(drive_mm / DRIVE_STEP_MM))) + 1)[1:]
+    return drive_mm <= 0.0 or any(all(free(_moved(frame_mm, sign * d)) for d in distances) for sign in (-1.0, 1.0))
 
 
 def frame_yaw(frame_mm) -> float:
@@ -241,13 +273,28 @@ def ranked_cells(soups, limits: Sequence[base_region.Constraint], step_mm: float
     return points[order], normals[order], yaws[cheapest[order]], cost[order]
 
 
+class _Regions:
+    """Keep-out regions in (x, y, heading): rows of (x, y, radius in mm, heading, angle of headings either side)."""
+
+    def __init__(self):
+        self.rows = np.zeros((0, 5))
+
+    def add(self, x: float, y: float, radius: float, yaw: float, angle: float) -> None:
+        self.rows = np.vstack([self.rows, [x, y, radius, yaw, angle]])
+
+    def holds(self, x: float, y: float, yaw: float) -> bool:
+        """Is a base inside one of the regions, in plan and in heading?"""
+        r = self.rows
+        return bool(((np.hypot(r[:, 0] - x, r[:, 1] - y) < r[:, 2]) & (_turned(r[:, 3], yaw) < r[:, 4])).any())
+
+
 def _descend(point_mm, yaw: float, start_cost: float, start_frame, limits, check: Callable, snap: Callable, *,
              step_mm: float, yaw_step: float, prefer: float, near_m: float, weight: float, evals: int,
              seed_mm=None, radius_mm: float = 0.0, facing: Optional[float] = None, facing_range: float = np.pi,
-             avoid=(), drive: Optional[Callable] = None, trace: Optional[Trace] = None):
+             avoid: Optional[_Regions] = None, drive: Optional[Callable] = None, trace: Optional[Trace] = None):
     """Nelder-Mead on (x, y, heading) from one usable base; returns the cheapest (cost, frame) it saw.
 
-    `drive`: ``frame_mm -> cost`` of the room to drive in (`drive_cost`), added to every base's cost; None = none.
+    `drive`: ``frame_mm -> cost`` of the way out, added to every base's cost; None = none.
 
     ? Derivative-free: the clearance has kinks wherever another pair of bodies becomes the nearest, and every value
     costs a planner call, so a few dozen evaluations of a 3-variable simplex are the whole budget.
@@ -263,9 +310,8 @@ def _descend(point_mm, yaw: float, start_cost: float, start_frame, limits, check
         asked = np.array([point_mm[0] + u[0] * step_mm, point_mm[1] + u[1] * step_mm, point_mm[2]])
         if seed_mm is not None and float(np.hypot(asked[0] - seed_mm[0], asked[1] - seed_mm[1])) > radius_mm:
             return _RULED_OUT
-        # Descents from different cells run into the same low point: keep off the bases already tried, each by its
-        # own radius (x, y, radius in mm).
-        if any(float(np.hypot(asked[0] - x, asked[1] - y)) < radius for x, y, radius in avoid):
+        # Descents from different starts run into the same low point: not onto a base that failed.
+        if avoid is not None and avoid.holds(asked[0], asked[1], yaw + u[2] * yaw_step):
             return _RULED_OUT
         if facing is not None and float(_turned(yaw + u[2] * yaw_step, facing)) > facing_range:
             return _RULED_OUT
@@ -297,22 +343,19 @@ def _descend(point_mm, yaw: float, start_cost: float, start_frame, limits, check
 
 
 def _clear_heading(at, normal, yaw: float, arm_cost: float, limits, check: Callable, *, prefer: float,
-                   yaw_steps: int, facing: Optional[float], facing_range: float, count: int,
-                   known_to_collide: bool = False):
+                   yaw_steps: int, facing: Optional[float], facing_range: float, count: int):
     """The cheapest heading of one ground cell where the robot does not collide: (yaw, arm cost, frame, clearance).
 
     The cell's cheapest heading first; if it collides, up to ``count - 1`` more of its allowed headings, cheapest
     first, each at least `HEADING_GAP` from every heading checked. None when all of them collide.
-    `known_to_collide`: the cheapest heading was checked before and collided; it is not asked again.
     """
     def checked(heading):
         frame = base_region.base_frames(at[None, :], normal[None, :], [heading])[0]
         return frame, check(frame)
 
-    if not known_to_collide:
-        frame, clearance = checked(yaw)
-        if clearance is not None:
-            return yaw, arm_cost, frame, clearance
+    frame, clearance = checked(yaw)
+    if clearance is not None:
+        return yaw, arm_cost, frame, clearance
     if count <= 1:
         return None
     yaws = np.linspace(-np.pi, np.pi, int(yaw_steps), endpoint=False)
@@ -333,32 +376,14 @@ def _clear_heading(at, normal, yaw: float, arm_cost: float, limits, check: Calla
     return None
 
 
-def _after_try(missed_by: Optional[Callable], frame, discs, tried, rows: int, step_mm: float, label: str, log):
-    """After the caller tried `frame`: on a near miss, narrow its last `rows` keep-away discs and its descent radius
-    to one grid cell (a working base is often a few cm or a turn away); returns the discs."""
-    if missed_by is None:
-        return discs
-    missed = missed_by(frame)
-    if missed is None or missed * 1000.0 < -NEAR_MISS_MM:
-        return discs
-    discs = discs.copy()
-    discs[-rows:, 2] = 1.5 * step_mm
-    x, y, _radius = tried[-1]
-    tried[-1] = (x, y, 1.5 * step_mm)
-    log(f"base_search: {label} was a near miss (best chain {1000.0 * missed:+.1f} mm): looking close around it too.")
-    return discs
-
-
 def proposals(soups, limits: Sequence[base_region.Constraint], check: Callable, snap: Callable, *,
               step_mm: float, yaw_steps: int, prefer: float, near_m: float, weight: float, spacing_mm: float,
               max_checks: int, refine_evals: int, seed_frame_mm=None, radius_mm: float = 0.0,
-              facing_range: float = np.pi, headings_per_cell: int = 1, missed_by: Optional[Callable] = None,
-              drive_mm: float = 0.0, drive_weight: float = 0.0, log=print,
-              trace: Optional[Trace] = None) -> Iterator[np.ndarray]:
-    """Yield base frames (4, 4, translation in mm) for the caller to solve the IK chain at.
+              facing_range: float = np.pi, headings_per_cell: int = 1, drive_mm: float = 0.0,
+              free: Optional[Callable] = None, log=print, trace: Optional[Trace] = None) -> Iterator[np.ndarray]:
+    """Yield base frames (4, 4, translation in mm) for the caller to try the arms at: the loop of the module docstring.
 
-    With a seed: first the descent from the seed itself, then the cells around it from the cheapest. The seed itself
-    is never yielded (the caller tried it).
+    Asking for the next one says that the arms failed at the last.
 
     Args:
         soups: The ground as triangle soups, each (vertices (V, 3) in mm, triangles (T, 3) of vertex rows).
@@ -368,23 +393,29 @@ def proposals(soups, limits: Sequence[base_region.Constraint], check: Callable, 
         step_mm, yaw_steps: The grid of ground cells and headings the search starts from.
         prefer: The arm extension that costs nothing (see `base_region.extension_cost`).
         near_m, weight: The clearance penalty (see `crowding`).
-        spacing_mm: A later proposal starts at least this far from every earlier one.
-        max_checks: How many grid cells may be collision-checked in each of the two passes (the descents' checks come
+        spacing_mm: Starts and descents stay at least this far from every failed base that faces a similar way
+            (`SIMILAR`).
+        max_checks: How many grid cells may be collision-checked in each of the two walks (the descents' checks come
             on top).
-        refine_evals: Cost evaluations per descent; 0 = yield the grid cell as it is.
-        seed_frame_mm: The base the user picked (4, 4), or None to search the whole ground at any heading.
+        refine_evals: Cost evaluations per descent; 0 = yield the start as it is.
+        seed_frame_mm: The base the user picked (4, 4), the first start, or None to search the whole ground at any
+            heading.
         radius_mm: How far from the seed, in plan, a base may stand.
         facing_range: How far from the seed's heading a base may be turned, in radians.
-        headings_per_cell: How many headings of one cell may be collision-checked, the cheapest first and the
-            others at least `HEADING_GAP` apart; 1 = only the cheapest. Each costs a planner call.
-        missed_by: ``frame_mm -> metres | None``, asked once the caller has tried a base: the smallest distance of
-            the best IK chain there (negative = overlapping), None when not measured. Within `NEAR_MISS_MM` of
-            clear, the next proposals keep only a grid cell away from it instead of `spacing_mm`.
-        drive_mm, drive_weight: The room to drive in (`drive_cost`): the robot moved this far forward and backward,
-            the cheaper way added to every base's cost; 0 = off. Two planner calls per base costed.
+        headings_per_cell: How many headings of one cell the second walk may check, the cheapest first and the others at
+            least `HEADING_GAP` apart; 1 = no second walk.
+        drive_mm: The way out: only bases the robot can leave straight, backward or forward, for this far are proposed
+            (`drives_out`); starts and descents keep to those that look so (`looks_out`). 0 = off.
+        free: ``frame_mm -> bool``, `check` without the clearance, for the way out; None: asks `check`.
         log: Where the progress lines go.
         trace: Filled with what the search does, as it goes.
     """
+    if free is None:
+        measured = check
+
+        def free(frame):
+            return measured(frame) is not None
+
     if trace is not None:
         unrecorded = check
 
@@ -397,23 +428,56 @@ def proposals(soups, limits: Sequence[base_region.Constraint], check: Callable, 
     if seed_frame_mm is not None:
         seed_frame_mm = np.asarray(seed_frame_mm, dtype=float)
         seed_mm, facing = seed_frame_mm[:3, 3], frame_yaw(seed_frame_mm)
-    yaw_step = 2.0 * np.pi / int(yaw_steps)
+    failed = _Regions()     # the bases the arms failed at
+    colliding = _Regions()  # the cells that collide or have no way out, so that their neighbours are not asked too
+    calls = given = 0
 
     def drive(frame) -> float:
-        """The room to drive in at a base, as a cost (`drive_cost`); 0 when off."""
-        if drive_mm <= 0.0 or drive_weight <= 0.0:
-            return 0.0
-        return drive_cost(frame, check, near_m, drive_weight, drive_mm)
+        """What a base costs for its way out."""
+        return 0.0 if looks_out(frame, free, drive_mm) else NO_WAY_OUT
+
+    def stands(frame) -> Optional[float]:
+        """`check` for a cell: None for one near a failed base, one that collides and one with no way out."""
+        nonlocal calls
+        x, y, yaw = float(frame[0, 3]), float(frame[1, 3]), frame_yaw(frame)
+        if failed.holds(x, y, yaw) or colliding.holds(x, y, yaw):
+            return None
+        calls += 1
+        clearance = check(frame)
+        if clearance is None or not looks_out(frame, free, drive_mm):
+            colliding.add(x, y, 1.5 * step_mm, yaw, SIMILAR_COLLIDING)
+            return None
+        return clearance
 
     bounds = dict(seed_mm=seed_mm, radius_mm=radius_mm, facing=facing, facing_range=facing_range)
-    descent = dict(step_mm=step_mm, yaw_step=yaw_step, prefer=prefer, near_m=near_m, weight=weight,
-                   evals=refine_evals, drive=drive, trace=trace, **bounds)
-    # Keep-away discs (x, y, radius in mm): around a colliding cell just its neighbours, which mostly collide too;
-    # around a base already tried the full spacing.
-    discs = np.zeros((0, 3))     # the full spacing around the bases already tried (the seed, the proposals)
-    blocked = np.zeros((0, 3))   # just the neighbours of a cell that collides
-    tried = []
-    given = 0
+
+    def fail(frame) -> None:
+        failed.add(frame[0, 3], frame[1, 3], spacing_mm, frame_yaw(frame), SIMILAR)
+
+    def base_from(at, yaw, start, frame, where) -> Optional[np.ndarray]:
+        """Descend from a start; the base to propose, or None when nothing usable was found from it."""
+        nonlocal given
+        cost, found = _descend(at, yaw, start, frame, limits, check, snap, step_mm=step_mm,
+                               yaw_step=2.0 * np.pi / int(yaw_steps), prefer=prefer, near_m=near_m, weight=weight,
+                               evals=refine_evals, avoid=failed, drive=drive, trace=trace, **bounds)
+        if cost >= NO_WAY_OUT:
+            log(f"base_search: {where}: it collides at home, is out of reach or has no straight way out, and so does "
+                "everything a step away.")
+            return None
+        if not drives_out(found, free, drive_mm):
+            log(f"base_search: {where}: no straight way out of ({found[0, 3]:.0f}, {found[1, 3]:.0f}) mm, the base it "
+                "leads to.")
+            fail(found)
+            return None
+        given += 1
+        log(f"base_search: proposal {given} at ({found[0, 3]:.0f}, {found[1, 3]:.0f}, {found[2, 3]:.0f}) mm, heading "
+            f"{np.degrees(frame_yaw(found)):.0f} deg, cost {cost:.3f}; from {where} "
+            + ("(unusable" if start >= NO_WAY_OUT else f"(cost {start:.3f}")
+            + f"), moved {float(np.hypot(*(found[:2, 3] - at[:2]))):.0f} mm, turned "
+            f"{np.degrees(float(_turned(frame_yaw(found), yaw))):.0f} deg.")
+        if trace is not None:
+            trace.proposed.append(found)
+        return found
 
     if seed_mm is not None:
         at, up = seed_mm[None, :], seed_frame_mm[None, :3, 2]
@@ -423,35 +487,10 @@ def proposals(soups, limits: Sequence[base_region.Constraint], check: Callable, 
             if clearance is not None:
                 start = float(base_region.extension_cost(at, up, limits, [facing], prefer)[0, 0]
                               + crowding(clearance, near_m, weight) + drive(seed_frame_mm))
-        # A seed the IK chain failed at keeps the next proposals the full spacing away. A seed that collides at home
-        # (or is out of reach) is just a colliding cell: its neighbours may stand clear, turned or a step aside, and
-        # the descent below cannot start from it to find them (B40, B52: working bases 130-190 mm from the placed one).
-        if start < _RULED_OUT:
-            discs = np.vstack([discs, [seed_mm[0], seed_mm[1], spacing_mm]])
-            tried.append((seed_mm[0], seed_mm[1], spacing_mm))
-            discs = _after_try(missed_by, seed_frame_mm, discs, tried, 1, step_mm, "the picked base", log)
-        else:
-            blocked = np.vstack([blocked, [seed_mm[0], seed_mm[1], 1.5 * step_mm]])
-        cost, frame = _descend(seed_mm, facing, start, seed_frame_mm, limits, check, snap, **descent)
-        moved = float(np.hypot(*(frame[:2, 3] - seed_mm[:2])))
-        turned = float(np.degrees(_turned(frame_yaw(frame), facing)))
-        if cost >= _RULED_OUT:
-            log("base_search: the picked base collides at home or is out of reach, and so is everything a step "
-                "away; looking further around it.")
-        elif moved < 1.0 and turned < 0.5:
-            log(f"base_search: the picked base is already the cheapest around (cost {cost:.3f}); looking further.")
-        else:
-            given += 1
-            log(f"base_search: proposal {given} at ({frame[0, 3]:.0f}, {frame[1, 3]:.0f}, {frame[2, 3]:.0f}) mm, "
-                f"cost {cost:.3f} (picked base "
-                + ("unusable" if start >= _RULED_OUT else f"{start:.3f}")
-                + f"; moved {moved:.0f} mm, turned {turned:.0f} deg from it).")
-            discs = np.vstack([discs, [frame[0, 3], frame[1, 3], spacing_mm]])
-            tried.append((frame[0, 3], frame[1, 3], spacing_mm))
-            if trace is not None:
-                trace.proposed.append(frame)
+        frame = base_from(seed_mm, facing, start, seed_frame_mm, "the picked base")
+        if frame is not None:
             yield frame
-            discs = _after_try(missed_by, frame, discs, tried, 1, step_mm, f"proposal {given}", log)
+            fail(frame)
 
     points, normals, yaws, costs = ranked_cells(soups, limits, step_mm, yaw_steps, prefer, **bounds)
     if trace is not None:
@@ -461,54 +500,24 @@ def proposals(soups, limits: Sequence[base_region.Constraint], check: Callable, 
             + ("within the search radius of the picked base, facing its way, " if seed_mm is not None else "")
             + "has every flange target within the arms' reach.")
         return
-    # Two passes over the cells, cheapest first. 1: each at its cheapest heading only, as the arm cost ranks them.
-    # 2, once 1 is used up: the cells that collided there, or were passed over beside one that did, at up to
-    # `headings_per_cell` headings. A cell that stands clear only turned is a worse base than one clear at its best
-    # heading (the chain fails there more often), so it must not take the place of those in the order, nor keep them
-    # out with its spacing.
-    collided = np.zeros(len(points), dtype=bool)   # collided at its cheapest heading in pass 1
-    clear = np.zeros(len(points), dtype=bool)      # clear at its cheapest heading in pass 1 (proposed, or spaced out)
-    passes = [1] + ([int(headings_per_cell)] if int(headings_per_cell) > 1 else [])
-    for number, count in enumerate(passes, start=1):
-        if number == 2:
-            blocked = np.zeros((0, 3))  # the colliding cells' discs were about their cheapest heading only
-            log(f"base_search: every cell is used up at its best heading ({given} base(s) proposed); trying the cells "
-                f"that collided there turned, up to {count} headings each.")
+    # The cells, cheapest first: each at its cheapest heading, then turned.
+    for count in [1] + ([int(headings_per_cell)] if int(headings_per_cell) > 1 else []):
         checks = 0
         for row in range(len(points)):
-            at = points[row]
-            if number == 2 and clear[row]:
-                continue
-            if any(len(d) and (np.hypot(d[:, 0] - at[0], d[:, 1] - at[1]) < d[:, 2]).any() for d in (discs, blocked)):
-                continue
             if checks >= max_checks:
-                log(f"base_search: stopped after {checks} collision-checked cell(s) in pass {number}, "
-                    f"{given} base(s) proposed.")
+                log(f"base_search: stopped after {checks} collision-checked cell(s).")
                 break
-            checks += 1
-            found = _clear_heading(at, normals[row], float(yaws[row]), float(costs[row]), limits, check,
+            before = calls
+            found = _clear_heading(points[row], normals[row], float(yaws[row]), float(costs[row]), limits, stands,
                                    prefer=prefer, yaw_steps=yaw_steps, facing=facing, facing_range=facing_range,
-                                   count=count, known_to_collide=bool(collided[row]))
+                                   count=count)
+            checks += calls > before
             if found is None:
-                collided[row] = collided[row] or number == 1
-                blocked = np.vstack([blocked, [at[0], at[1], 1.5 * step_mm]])
                 continue
-            if number == 1:
-                clear[row] = True
             yaw, arm_cost, frame, clearance = found
-            start = float(arm_cost + crowding(clearance, near_m, weight) + drive(frame))
-            cost, frame = _descend(at, yaw, start, frame, limits, check, snap, avoid=tried, **descent)
-            given += 1
-            moved = float(np.hypot(*(frame[:2, 3] - at[:2])))
-            turned = ("" if yaw == float(yaws[row]) else
-                      f", turned {np.degrees(float(_turned(yaw, float(yaws[row])))):.0f} deg from its best heading")
-            log(f"base_search: proposal {given} at ({frame[0, 3]:.0f}, {frame[1, 3]:.0f}, {frame[2, 3]:.0f}) mm, "
-                f"cost {cost:.3f} (grid cell {start:.3f}, moved {moved:.0f} mm; cell {row + 1} of {len(points)} by "
-                f"arm cost{turned}, pass {number}, {checks} checked in it).")
-            discs = np.vstack([discs, [at[0], at[1], spacing_mm], [frame[0, 3], frame[1, 3], spacing_mm]])
-            tried.append((frame[0, 3], frame[1, 3], spacing_mm))
-            if trace is not None:
-                trace.proposed.append(frame)
-            yield frame
-            discs = _after_try(missed_by, frame, discs, tried, 2, step_mm, f"proposal {given}", log)
+            frame = base_from(points[row], yaw, float(arm_cost + crowding(clearance, near_m, weight)), frame,
+                              f"cell {row + 1} of {len(points)}" + (", turned" if yaw != float(yaws[row]) else ""))
+            if frame is not None:
+                yield frame
+                fail(frame)
     log(f"base_search: every reachable ground cell is used up ({given} base(s) proposed).")

@@ -20,7 +20,7 @@ Rhino-free (numpy only).
 
 from __future__ import annotations
 
-from typing import Callable, NamedTuple
+from typing import Callable, List, NamedTuple, Sequence
 
 import numpy as np
 
@@ -68,13 +68,18 @@ def moved(frame_mm, forward_mm: float, sideways_mm: float, turn: float) -> np.nd
     return frame @ local
 
 
-def certify(frame_mm, check: Callable[[np.ndarray], bool], *, sigma=SIGMA, count: int = DIRECTIONS,
+def certify(frame_mm, check_many: Callable[[List[np.ndarray]], Sequence[bool]], *, sigma=SIGMA, count: int = DIRECTIONS,
             k_max: float = K_MAX, resolution: float = RESOLUTION) -> Tolerance:
     """The tolerance of a base: the largest k (up to `k_max`) at which every direction still passes.
 
+    The planned base and every direction at `k_max` first; then the radius is bisected over the directions that failed,
+    all at the same size at once. A direction that passes at a size has its own radius beyond it, so only the ones that
+    fail there can hold the smallest radius and stay in. Taking the bases of one size together lets the check measure
+    them pose by pose (`base_nudge.ChainProbe.many`: one scene sync per pose, not per base).
+
     Args:
         frame_mm: The planned base frame (4, 4), translation in mm.
-        check: ``frame_mm -> bool``, True where the keyframes work at this base.
+        check_many: base frames (mm) -> for each, True where the keyframes work at this base.
         sigma: One sigma of the drive's error (forward mm, sideways mm, turn radians).
         count: How many directions to look along.
         k_max: Look no further than this many sigmas.
@@ -82,29 +87,29 @@ def certify(frame_mm, check: Callable[[np.ndarray], bool], *, sigma=SIGMA, count
     """
     frame = np.asarray(frame_mm, dtype=float)
     scale = np.asarray(sigma, dtype=float)
-    checks = 0
 
-    def passes(direction, k) -> bool:
-        nonlocal checks
-        checks += 1
-        return bool(check(moved(frame, *(k * direction * scale))))
+    def at(direction, k) -> np.ndarray:
+        return moved(frame, *(k * direction * scale))
 
-    if not passes(np.zeros(3), 0.0):
+    looked = list(directions(count))
+    planned, *passed = check_many([frame] + [at(direction, k_max) for direction in looked])
+    checks = 1 + len(looked)
+    if not planned:
         return Tolerance(0.0, frame, checks)
-    best, failing = float(k_max), None
-    for direction in directions(count):
-        if best <= 0.0 or passes(direction, best):
-            continue
-        # Fails at `best`: its own radius is smaller. Bisect between a passing `low` and a failing `high`.
-        low, high = 0.0, best
-        while high - low > resolution:
-            middle = 0.5 * (low + high)
-            if passes(direction, middle):
-                low = middle
-            else:
-                high = middle
-        best, failing = low, moved(frame, *(high * direction * scale))
-    return Tolerance(best, failing, checks)
+    looked = [direction for direction, ok in zip(looked, passed) if not ok]
+    if not looked:
+        return Tolerance(float(k_max), None, checks)
+    low, high, failing = 0.0, float(k_max), at(looked[0], k_max)
+    while high - low > resolution:
+        middle = 0.5 * (low + high)
+        passed = check_many([at(direction, middle) for direction in looked])
+        checks += len(looked)
+        failed = [direction for direction, ok in zip(looked, passed) if not ok]
+        if failed:
+            high, looked, failing = middle, failed, at(failed[0], middle)
+        else:
+            low = middle
+    return Tolerance(low, failing, checks)
 
 
 def words(k: float, sigma=SIGMA, k_max: float = K_MAX) -> str:

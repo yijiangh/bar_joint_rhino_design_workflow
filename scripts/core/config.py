@@ -264,6 +264,9 @@ OWN_TOOL_MIN_GAP_M = 0.001
 #: post-optimise move the base until it holds, and CheckIK's tolerance measures how far the base may miss before it
 #: breaks. The same scale as OWN_TOOL_MIN_GAP_M, so such a chain also passes the wrist 1 flag.
 BASE_NUDGE_CLEARANCE_M = 0.001
+#: The solve moves the base to resolve collisions, as ResolveCollision does, when the best IK branch there overlaps by
+#: no more than this, metres (or keeps less than BASE_NUDGE_CLEARANCE_M). Deeper ones are left to the next base.
+BASE_NUDGE_FROM_OVERLAP_M = 0.010
 #: How far ResolveCollision may move the base origin (mm) and turn it (degrees) from the base the user picked.
 BASE_NUDGE_MAX_MM = 150.0
 BASE_NUDGE_MAX_DEG = 10.0
@@ -623,19 +626,18 @@ DEBUG_BASE_REGION_COLLISION_BUDGET_S = 60.0  # measured: about 12 ms per check, 
 DEBUG_BASE_REGION_SHADE = "cost"
 
 # ---------------------------------------------------------------------------
-# Base search (RSIKKeyframe and RSIKKeyframeAll alike): where to try the IK chain when the
-# picked / placed base fails: the BaseSearch choice at the collision-options prompt. This is
+# Base search (RSIKKeyframe and RSIKKeyframeAll alike): where to try the IK chain: the BaseSearch choice at the collision-options prompt. This is
 # its first default; then the last answer is kept for the session. The IK chain is the
 # yes / no on every base.
-#   "single":   only the picked / placed base.
-#   "sample":   random points within IK_BASE_SAMPLE_RADIUS of the picked base, same heading.
+#   "single":   only the picked / placed base, as it is: it is not moved.
+#   "sample":   the picked base, then random points within IK_BASE_SAMPLE_RADIUS of the picked base, same heading.
 #   "optimise": bases proposed by core.base_search -- cheapest arm extension over all
 #               flange targets, clear of the scene with the arms at home -- starting at
 #               the picked base and staying within IK_BASE_SAMPLE_RADIUS of it (the circle
 #               drawn around it) and within IK_BASE_SEARCH_FACING_DEG of its heading.
 # ---------------------------------------------------------------------------
 IK_BASE_SEARCH = "optimise"
-IK_BASE_SEARCH_MAX_PROPOSALS = 10         # bases to try after the picked one
+IK_BASE_SEARCH_MAX_PROPOSALS = 20         # optimised bases the arms are tried at; the first is the picked one's
 # How far a proposal may be turned from the picked heading. The bar's left / right tools
 # were assigned from that heading: past 90 deg the arms would cross.
 IK_BASE_SEARCH_FACING_DEG = 90.0
@@ -646,13 +648,15 @@ IK_BASE_SEARCH_PREFERRED_EXTENSION = 0.65  # shoulder-to-wrist distance over rea
 # WEIGHT at contact (the arm cost runs from 0 to 1). 0 mm = off.
 IK_BASE_SEARCH_CLEARANCE_MM = 300.0
 IK_BASE_SEARCH_CLEARANCE_WEIGHT = 0.25
-# Room to drive in: Cindy (arms at home) moved this far forward and this far backward along
-# her heading; each way costs as the clearance above at the moved pose (the full WEIGHT where
-# she collides there), and the cheaper way is added to the base's cost: she drives in
-# straight, so one free way is enough. 0 = off. Two planner calls per base costed.
-IK_BASE_SEARCH_DRIVE_MM = 100.0
-IK_BASE_SEARCH_DRIVE_WEIGHT = 0.25
-IK_BASE_SEARCH_SPACING_MM = 200.0         # a later proposal starts this far from the earlier ones
+# The way out: Cindy (arms at home) must be able to drive this far straight backward or forward
+# from a base; she drives in and back out the same way, so one free side is enough. A
+# requirement: a base without one is skipped (BaseSearch = Single: a warning), and no base is
+# moved to one. While searching, one check 500 mm away stands for it. 0 = off.
+IK_BASE_SEARCH_DRIVE_MM = 1000.0
+# After a base the arms failed at, starts and descents keep this far from it, unless they face
+# another way (45 deg or more). Closer, the search circles one bad spot: seven hard bars took 44
+# tries at 50 mm, 24 at 100, 20 at 200 (and B52 failed at 50 and 100).
+IK_BASE_SEARCH_SPACING_MM = 200.0
 IK_BASE_SEARCH_MAX_CHECKS = 300           # grid cells collision-checked per run, ~12 ms each
 # Headings a grid cell is collision-checked at before it is given up: its cheapest first, then
 # the next cheapest at least 20 deg apart; 10 covers every heading within FACING_DEG (90) of

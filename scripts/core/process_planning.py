@@ -180,23 +180,15 @@ def home_check(process: Process, store: dict, bar: str, log=print):
         callable: base frame (4, 4), translation in mm -> None where she overlaps something, else NaN (not measured);
         always NaN when the process has no home joints.
     """
-    import numpy as np
-
-    from core.process_display import place
-
     robot_id = process.actions[f"{short(bar)}_J"].robot
     home_movement = movement(process, bar, "R", "R_home")
     home = dict(home_movement.target.joints.get(robot_id) or {})
-    scene = process.scene_at(home_movement)
+    world = PoseWorld(store, process.scene_at(home_movement), robot_id, log=log)
 
     def check(frame_mm) -> Optional[float]:
         if not home:
             return float("nan")
-        matrix = np.array(frame_mm, dtype=float)
-        matrix[:3, 3] /= 1000.0
-        trial = scene.copy()
-        place(trial, robot_id, Pose.from_matrix(matrix), home)
-        distances = pose_distances(store, trial, robot_id, 0.0, log=log)
+        distances = world.distances(frame_mm, home, 0.0)
         return None if any(distance < 0.0 for distance in distances.values()) else float("nan")
 
     return check
@@ -393,6 +385,56 @@ def arm_check(store: dict, scene: Scene, robot_id: str, margin: float = 0.0, arm
     by_name = dict(zip(configuration.joint_names, configuration.joint_values))
     names = [f"{arm}_{joint}" for arm in (arms or ("left_ur_arm", "right_ur_arm")) for joint in UR_JOINT_NAMES]
     return mirror.search_check(names, margin, **options), names, [by_name[name] for name in names]
+
+
+def set_base(client, frame_mm) -> None:
+    """Stand the planned robot at a base frame (4, 4), translation in mm: PyBullet's robot body alone.
+
+    What the robot carries is not moved; a `SearchCheck` (`PoseWorld.distances`) poses that itself.
+    """
+    import numpy as np
+    import pybullet
+
+    matrix = np.array(frame_mm, dtype=float)
+    matrix[:3, 3] /= 1000.0
+    pose = Pose.from_matrix(matrix)
+    pybullet.resetBasePositionAndOrientation(client.robot_puid, pose.position, pose.orientation,
+                                             physicsClientId=client.client_id)
+
+
+class PoseWorld:
+    """One pose's scene, synced once, and the robot moved in it: for measuring many bases at that pose.
+
+    Only the robot's base and arm joints are set in PyBullet per base; everything else stays as synced. The distances
+    are those of `pose_distances` for the scene with the robot placed there.
+
+    - ! All poses of a robot share its one planning world, so this is good only until the next sync. It notices one
+      (compas_fab keeps a new state object per `set_robot_cell_state`) and syncs its scene again. So go pose by pose,
+      all the bases of one before the next: alternating costs a sync each time.
+    """
+
+    def __init__(self, store: dict, scene: Scene, robot_id: str, log=print):
+        self._store, self._scene, self._robot_id, self._log = store, scene, robot_id, log
+        self._check = self._names = self._margin = self._synced = None
+        #: How often the scene was synced.
+        self.syncs = 0
+
+    def ready(self, margin: float):
+        """The mirror's client, the scene synced and the check built for this margin."""
+        mirror = mirror_for(self._store, self._robot_id, self._log)
+        if self._synced is None or mirror.client.robot_cell_state is not self._synced:
+            self._check = None
+        if self._check is None or margin != self._margin:
+            self._check, self._names, _values = arm_check(self._store, self._scene, self._robot_id, margin,
+                                                          log=self._log, base_moves=True)
+            self._margin, self._synced = margin, mirror.client.robot_cell_state
+            self.syncs += 1
+        return mirror.client
+
+    def distances(self, frame_mm, joints: Mapping[str, float], margin: float) -> Dict[Tuple[str, str], float]:
+        """As `pose_distances`, with the robot at this base and these joints (names -> radians, both arms' 12)."""
+        set_base(self.ready(margin), frame_mm)
+        return self._check.distances([float(joints[name]) for name in self._names], signed=True)
 
 
 def pose_distances(store: dict, scene: Scene, robot_id: str, margin: float, log=print) -> Dict[Tuple[str, str], float]:

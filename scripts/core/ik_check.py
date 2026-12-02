@@ -307,6 +307,30 @@ def missing_keyframes(has_assembly: bool, has_support: bool, hold_robot: str = N
     return out
 
 
+def plan_collisions(process, store: dict, log=print) -> tuple:
+    """Every pose of the whole process in which a robot collides (RSExportProcess): CheckIK's collision check, alone.
+
+    About 0.4 s per pose. Bars without IK have no pose to check.
+
+    Returns:
+        tuple: ``(hits, unchecked, poses)``: one line per colliding pose, e.g. "B47 hold: robots/alice x
+        robots/cindy/right_ur_arm_wrist_1_link", one per pose whose check failed, and the number of poses.
+    """
+    from core import plan_steps
+
+    hits, unchecked = [], []
+    steps, _skipped = plan_steps.timeline(process)
+    for step in steps:
+        try:
+            hit = _collision_summary(process, store, plan_steps.step_scene(process, step), log)
+        except Exception as exc:  # noqa: BLE001 -- reported, never passed
+            unchecked.append(f"{step.label}: {type(exc).__name__}: {exc}")
+            continue
+        if hit:
+            hits.append(f"{step.label}: {hit}")
+    return hits, unchecked, len(steps)
+
+
 def check_all(process, store: dict, bar_map: dict, progress=print) -> list:
     """Check every real bar: its saved assembly and support keyframes, and the ones it lacks.
 

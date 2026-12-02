@@ -50,8 +50,10 @@ Flow
    had stays valid instead of standing at a base it was not solved for.
 7. Support pass: every bar in the hold plan whose grasp + base picks are already
    stored gets its support keyframe re-solved NON-interactively at the stored
-   base; bars without picks are listed for the single-bar interactive flow
-   (grasps are hand-picked, never auto-generated).
+   base, and when that fails at the bases ``BaseSearch`` gives around it (Single:
+   none). A hold that no base works for loses its old arm poses, so they cannot be
+   exported; its picks stay. Bars without picks are listed for the single-bar
+   interactive flow (grasps are hand-picked, never auto-generated).
 
 No preview geometry
 -------------------
@@ -479,14 +481,21 @@ def _margin_lines(margins) -> str:
 
 
 @session_log.timed()
-def _support_resolve_pass(collisions):
-    """Re-solve every hold whose grasp and base picks are stored, then check every release.
+def _support_resolve_pass(collisions, base_search="optimise", soups=None, moved=None):
+    """Solve every hold whose grasp and base picks are stored again, then check every release.
 
-    Runs after the assembly loop. For every bar in the hold plan (in hold-start
-    order): if its grasp and base picks are stored (so the process holds the hold),
-    its support IK is re-solved NON-interactively at the stored base, on the
-    support robot's mirror in the hold's scene; otherwise it is listed for the
-    single-bar interactive flow. Grasps are never auto-picked.
+    Runs after the assembly loop, on the robots' new poses. For every bar in the hold plan (in hold-start order): if its
+    grasp and base picks are stored (so the process holds the hold), it is solved by `support_base.solve_hold`: at the
+    stored base, and when that fails at the bases ``base_search`` gives around it (``"single"``: none, the stored base
+    is the user's). Otherwise it is listed for the single-bar interactive flow. Grasps are never auto-picked.
+
+    ! A hold that no base works for loses its old arm poses (the grasp and base picks stay): they collide, or no longer
+      fit, and would be exported. Not when Esc stopped it or it broke off with an error: then it was not shown to fail.
+
+    Args:
+        base_search (str): the BaseSearch answer.
+        soups (list | None): every walkable ground as triangle soups.
+        moved (list | None): gets ``(hold, mm moved, degrees turned)`` of each hold solved at another base.
 
     Returns:
         tuple: ``(resolved_ids, need_pick_ids, failed)`` where ``failed`` is
@@ -495,7 +504,7 @@ def _support_resolve_pass(collisions):
     from core.hold_schedule import derive_hold_plan
     from core.rhino_bar_registry import collect_hold_inputs, get_bar_seq_map
 
-    config, store, support_ik = ikf.config, ikf.keyframe_store, ikf.support_ik
+    config, store = ikf.config, ikf.keyframe_store
     bar_map = get_bar_seq_map()
     try:
         bar_seq, supported, timing = collect_hold_inputs(bar_map)
@@ -506,8 +515,13 @@ def _support_resolve_pass(collisions):
     if not hold_plan:
         return [], [], []
     process = ikf._core_process("RSIKKeyframeAll")
-    resolved, need_pick, failed = [], [], []
-    check_collision = bool(collisions)
+    resolved, need_pick, failed, stopped = [], [], [], []
+
+    def stop():
+        if not stopped and _escape_pressed():
+            stopped.append(True)
+        return bool(stopped)
+
     for bar_id in sorted(hold_plan, key=lambda b: hold_plan[b]["hold_start_seq"]):
         oid = bar_map[bar_id][0]
         grasp_raw = rs.GetUserText(oid, config.KEY_SUPPORT_GRASP_FRAME)
@@ -516,6 +530,9 @@ def _support_resolve_pass(collisions):
             need_pick.append(bar_id)
             continue
         robot_name = hold_plan[bar_id]["robot_name"]
+        if stop():
+            failed.append((bar_id, "stopped by Esc, not tried; it keeps its old pose"))
+            continue
         print(f"RSIKKeyframeAll: re-solving {robot_name}'s hold on {bar_id} ...")
         try:
             mirror, template = ikf.process_planning.hold_solve_state(process, sc.sticky, f"bars/{bar_id}")
@@ -523,28 +540,32 @@ def _support_resolve_pass(collisions):
             base_mm = np.asarray(json.loads(base_raw), dtype=float)
             tool0_mm = grasp_mm @ np.asarray(config.BAR_GRASP_TO_TOOL0["Robotiq"], dtype=float)
             with mirror.lend() as planner:
-                held = support_ik.solve_support_ik(planner, template, base_mm, tool0_mm,
-                                                   check_collision=check_collision)
-                approach = None if held is None else support_ik.solve_support_ik(
-                    planner, held, base_mm, store.approach_tool0_from_grasp(tool0_mm),
-                    check_collision=check_collision)
-            if held is None or approach is None:
-                raise RuntimeError("support IK failed at the stored base")
-            approach_cfg = support_ik.extract_group_config(approach, config.SUPPORT_GROUP, mirror.cell)
-            held_cfg = support_ik.extract_group_config(held, config.SUPPORT_GROUP, mirror.cell)
-            if check_collision:
-                # * The hold must also clear its release scene (what was built while it held).
-                found = ikf.process_planning.hold_release_collisions(
-                    process, sc.sticky, f"bars/{bar_id}", ikf.process_source.pose_from_mm(base_mm),
-                    dict(zip(held_cfg["joint_names"], held_cfg["joint_values"])),
-                    dict(zip(approach_cfg["joint_names"], approach_cfg["joint_values"])))
-                if found:
-                    raise RuntimeError(f"collides in its release scene: {'; '.join(found)}")
-            store.write_bar_support_keyframe(oid, robot_name, base_mm, grasp_mm, approach_cfg, held_cfg)
-            resolved.append(bar_id)
+                solved, why = ikf.support_base.solve_hold(
+                    process, sc.sticky, f"bars/{bar_id}", planner, template, mirror.cell, base_mm, tool0_mm, soups,
+                    mode=base_search, collisions=bool(collisions), stop=stop,
+                    log=lambda line: print(f"RSIKKeyframeAll: {bar_id} hold: {line}"))
+            if solved is None and stopped:
+                failed.append((bar_id, "stopped by Esc; it keeps its old pose"))
+                continue
+            if solved is None:
+                store.drop_support_joints(oid)
+                failed.append((bar_id, f"{robot_name}: {why}. The old pose was removed, so the hold is unsolved: run "
+                                       "RSIKKeyframe on this bar."))
+                print(f"RSIKKeyframeAll: {bar_id}: support re-solve FAILED ({why}); its old pose was removed.")
+            else:
+                store.write_bar_support_keyframe(oid, robot_name, solved.base_mm, grasp_mm, solved.approach, solved.held)
+                resolved.append(bar_id)
+                if np.allclose(solved.base_mm, base_mm):
+                    continue
+                if moved is not None:
+                    moved.append((f"{bar_id} hold ({robot_name})",
+                                  float(np.linalg.norm(solved.base_mm[:3, 3] - base_mm[:3, 3])),
+                                  ikf._turn_deg(base_mm, solved.base_mm)))
+            # * The other support robot may stand next to this one: the next hold is solved beside its new place.
+            process = ikf._core_process("RSIKKeyframeAll")
         except Exception as exc:  # noqa: BLE001 -- one hold must not stop the pass
             session_log.caught(exc)
-            failed.append((bar_id, f"{type(exc).__name__}: {exc}"))
+            failed.append((bar_id, f"{type(exc).__name__}: {exc}; it keeps its old pose"))
             print(f"RSIKKeyframeAll: {bar_id}: support re-solve FAILED ({exc}).")
     # * Every release in its own moment, now that the holds are solved.
     ikf._core_release_report("RSIKKeyframeAll", None, [f"bars/{b}" for b in resolved])
@@ -1116,7 +1137,8 @@ def main():
         # list the rest for the single-bar interactive flow. Not after an Esc: it
         # is the other long step, and the user asked to stop.
         support_resolved, support_need_pick, support_failed = (
-            ([], [], []) if not_tried else _support_resolve_pass(collisions))
+            ([], [], []) if not_tried else _support_resolve_pass(
+                collisions, base_search, ikf.ik_check.ground_soups(grounds, soup_cache), moved))
 
         # Calculation finished: clear the preview layers BEFORE the modal summary
         # so the per-bar solved/failed colors are the only thing left on screen.

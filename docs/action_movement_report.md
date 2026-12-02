@@ -434,8 +434,8 @@ the builder must be callable both before and after IK exists.
   (standoff behind the grabbed-joint center, on the ground, facing the bar),
   solves each chain once at that base without sampling, then runs a
   **support pass**: every hold whose grasp and base picks are already stored
-  is re-solved without UI at the stored base
-  (`resolve_support_keyframe_noninteractive`); holds without picks are listed
+  is re-solved without UI at the stored base, or at one the base search finds
+  around it (`core/support_base.py`); holds without picks are listed
   for the interactive button.
 - `RSExportBarAction` writes `__J` and `__R` for one bar, plus `__H` and
   `__HR` when the bar is in the hold plan and solved, and refreshes

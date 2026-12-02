@@ -22,13 +22,13 @@ import os
 import sys
 from contextlib import contextmanager
 from types import SimpleNamespace
-from typing import Dict, List, Mapping, Optional, Tuple
+from typing import Dict, Iterator, List, Mapping, Optional, Tuple
 
 import session_log
 from core import config
 from core import core_lib  # noqa: F401  (puts scaffolding_assembly_core on sys.path)
 from scaffolding_assembly_core.process import Process
-from scaffolding_assembly_core.process.hold import hold_scenes
+from scaffolding_assembly_core.process.hold import closing_movement, hold_scenes, release_movement
 from scaffolding_assembly_core.process.scenes import seeded
 from scaffolding_assembly_core.geometry import Pose
 from scaffolding_assembly_core.mirrors.compas import frame_from_pose
@@ -36,7 +36,7 @@ from scaffolding_assembly_core.mirrors.compas_fab import CompasFabMirror
 from scaffolding_assembly_core.robot import FLANGE_SUFFIX, RobotModel
 from scaffolding_assembly_core.scene import Scene
 from scaffolding_assembly_core.urdf import UR_JOINT_NAMES
-from core.plan_steps import releases_after  # noqa: F401  (the release check's callers ask here)
+from core.plan_steps import releases_after, step_scene, timeline  # noqa: F401  (the release check's callers ask here)
 
 #: `sc.sticky` key of the mirrors, robot id -> CompasFabMirror.
 MIRRORS_KEY = "bar_joint:core_mirrors"
@@ -220,6 +220,88 @@ def hold_solve_state(process: Process, store: dict, bar: str, log=print):
 def hold_scene(process: Process, bar: str, which: int = 0) -> Scene:
     """One of a hold's two scenes (`hold.hold_scenes`): 0 to solve it in, 1 to check it in (the release)."""
     return hold_scenes(process, f"{short(bar)}_H")[which]
+
+
+@session_log.timed()
+def hold_leave_state(process: Process, store: dict, bar: str, log=print):
+    """The support robot's planning state when it leaves a hold: its gripper off the bar, what was built around it.
+
+    Returns:
+        RobotCellState: To pose the robot in at any base (`support_base.stowed_check`); its own arm is as synced.
+    """
+    action = process.actions[f"{short(bar)}_HR"]
+    return sync_seeded(store, process.scene_at(action.movements[-1]), action.robot, log=log, report_parked=False).state.copy()
+
+
+def _hold_pairs(process: Process, store: dict, robot_id: str, scene: Scene, base: Pose, joints: Mapping[str, float],
+                log) -> List[Tuple[str, str]]:
+    """What touches a support robot or its gripper in a scene, the robot placed there; not the other robots' tools."""
+    robot = scene.robots[robot_id]
+    robot.base, robot.base_tracked = base, True
+    robot.joints, robot.unmeasured = {**robot.joints, **{n: float(v) for n, v in joints.items()}}, frozenset()
+    mirror = sync_seeded(store, scene, robot_id, log=log, report_parked=False)
+    own = (f"{robot_id}/", *process.robots[robot_id].tools.values())
+    return [pair for pair in mirror.collisions(full_report=True) if any(name.startswith(own) for name in pair)]
+
+
+def _hold_steps(process: Process, bar: str) -> Iterator[Tuple[str, Scene]]:
+    """(label, scene) of every pose Cindy has while a hold lasts, e.g. ("B47 retreat", its scene)."""
+    action_id = f"{short(bar)}_H"
+    position = {id(movement): i for i, (_action, movement) in enumerate(process.movements())}
+    first = position[id(closing_movement(process, action_id))]
+    last = position[id(release_movement(process, action_id))]
+    for step in timeline(process)[0]:
+        if first < position[id(step.movement)] < last:
+            yield step.label, step_scene(process, step)
+
+
+@session_log.timed()
+def hold_collisions(process: Process, store: dict, bar: str, base: Pose, held: Mapping[str, float],
+                    approach: Mapping[str, float], log=print) -> List[str]:
+    """Check a hold candidate for as long as it lasts: where it is let go, then against every pose Cindy has meanwhile.
+
+    The release (`hold_release_collisions`) does not see Cindy while she retreats from the bar and puts in the next
+    ones, and she is usually solved before the hold is. Stops at the first moment that collides.
+
+    Args, raises: As `hold_release_collisions`.
+
+    Returns:
+        list[str]: Colliding pairs, each with its moment, e.g. "B47 retreat: robots/cindy x
+        robots/alice/ur_arm_wrist_1_link"; empty if clear.
+    """
+    found = hold_release_collisions(process, store, bar, base, held, approach, log=log)
+    if found:
+        return [f"release, {pair}" for pair in found]
+    robot_id = process.actions[f"{short(bar)}_H"].robot
+    for label, scene in _hold_steps(process, bar):
+        pairs = _hold_pairs(process, store, robot_id, scene, base, held, log)
+        if pairs:
+            return [f"{label}: {a} x {b}" for a, b in pairs]
+    return []
+
+
+@session_log.timed()
+def hold_grasp_collisions(process: Process, store: dict, bar: str, base: Pose, held: Mapping[str, float],
+                          log=print) -> List[str]:
+    """What the closed-in gripper itself hits during a hold: the grasp fixes where it is, so no other base helps.
+
+    Args:
+        base, held: Any base and joints that reach the grasp, collisions or not.
+
+    Returns:
+        list[str]: The pairs of the first moment that collides, e.g. "where it grips: tools/alice/SupportGripper x
+        robots/cindy"; empty if the gripper is clear.
+    """
+    p = short(bar)
+    robot_id = process.actions[f"{p}_H"].robot
+    tools, arm = set(process.robots[robot_id].tools.values()), f"{robot_id}/"
+    solve, release = hold_scenes(process, f"{p}_H")
+    for label, scene in (("where it grips", solve), *_hold_steps(process, bar), ("where it lets go", release)):
+        pairs = [(a, b) for a, b in _hold_pairs(process, store, robot_id, scene, base, held, log)
+                 if (a in tools or b in tools) and not (a.startswith(arm) or b.startswith(arm))]
+        if pairs:
+            return [f"{label}: {a} x {b}" for a, b in pairs]
+    return []
 
 
 @session_log.timed()

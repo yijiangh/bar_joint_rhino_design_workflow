@@ -220,3 +220,24 @@ def test_esc_leaves_the_remaining_bars_unmeasured_and_says_so(monkeypatch):
     assert [r.tolerance for r in reports] == [None, 2.5, None, None]
     assert reports[0].tolerance_line == ""          # stale: skipped
     assert [r.tolerance_line for r in reports[2:]] == ["not measured (Esc)"] * 2
+
+
+def test_plan_collisions_names_the_pose_and_never_passes_a_failed_check(monkeypatch):
+    from types import SimpleNamespace
+
+    from core import plan_steps
+
+    steps = [SimpleNamespace(label=label) for label in ("B1 approach", "B1 hold", "B1 home")]
+    monkeypatch.setattr(plan_steps, "timeline", lambda process: (steps, []))
+    monkeypatch.setattr(plan_steps, "step_scene", lambda process, step: step.label)
+
+    def collisions(process, store, scene, log):
+        if scene == "B1 home":
+            raise KeyError("no mirror")
+        return "robots/alice x robots/cindy" if scene == "B1 hold" else ""
+
+    monkeypatch.setattr(ik_check, "_collision_summary", collisions)
+    hits, unchecked, poses = ik_check.plan_collisions(None, {})
+    assert hits == ["B1 hold: robots/alice x robots/cindy"]
+    assert len(unchecked) == 1 and unchecked[0].startswith("B1 home: KeyError")
+    assert poses == 3

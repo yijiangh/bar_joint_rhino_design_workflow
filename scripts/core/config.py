@@ -441,6 +441,10 @@ OBSTACLE_TOOL_NAMES = {
 # robot would appear (and collide) bare-armed -- and its gripper/tools sit
 # exactly where the other robot is working.
 SUPPORT_TOOL0_LINK = "ur_arm_tool0"
+
+# The support robots' arm while they drive: the "stow" state of husky.srdf and belle.srdf, pan to wrist 3. The base
+# search for a hold (core.support_base) needs a pose to check the base and its way out with; the process has none.
+SUPPORT_STOW_CONF_6 = [0.0, -0.4589, -2.6826, -1.57079, 1.57, 0.0]
 ASSEMBLY_TOOL0_LINKS = {
     "left": "left_ur_arm_tool0",
     "right": "right_ur_arm_tool0",

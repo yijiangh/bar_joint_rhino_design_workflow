@@ -595,6 +595,7 @@ three TCP points per side. Then run AssemblyTool mode twice, once per side.
 - **Walk-through of the undecided bars.** Bars with nothing to go by are then visited one by one, before the Continue / Flip prompt: each is selected and the viewport zooms onto it, its base is marked in red (dot + heading line) and the other side in grey, and the command line asks **Keep / Flip / KeepRest** (Enter = Keep). Esc stops the walk-through; the bars not reached stay "undecided" in the prompt and the summary. The viewport is put back afterwards.
 - **FlipAll / FlipOne** at the off-ramp prompt move bases to the other side of their bar (FlipOne asks for the bar: click its centre line or tube; only bars with a placed base are pickable). The saved base frame and the L/R tool sides follow the flip; a flip also clears any hand-picked tool side, since it is you re-deciding the approach.
 - **BaseSearch** at the collision-options prompt (one answer for the whole batch, remembered for the session; RSIKKeyframe asks the same question and does the same with it) decides at which bases the arms are tried. **Optimised** (the default, `config.IK_BASE_SEARCH`): up to `IK_BASE_SEARCH_MAX_PROPOSALS` (20) bases from the base search ([base_search.md](base_search.md)), the first one optimised from the placed base; the arms are not tried at the placed base itself. **Single**: only the placed base, as it is: it is not moved, not by PostOptimize either. This is how you keep your own base. **Random**: the placed base, then up to `IK_BASE_SAMPLE_MAX_ITER` random bases within `IK_BASE_SAMPLE_RADIUS`, same heading. At each base the IK branch with the most clearance is taken; when it overlaps by up to 10 mm (`BASE_NUDGE_FROM_OVERLAP_M`), the base is moved to clear it, as ResolveCollision does (not with Single). Every base must have a straight way out: Cindy, arms at home, drives `IK_BASE_SEARCH_DRIVE_MM` (1000 mm) backward or forward without hitting anything; a base without one is skipped (with Single: a warning). The summary lists every bar solved at a base other than the placed one.
+- **Support holds** are solved again after the bars, for every hold whose grasp and base are saved. The saved base is tried first, as it is. When it fails, BaseSearch looks around it ([base_search.md](base_search.md) §6); with **Single** it does not, so a base you placed by hand never moves. A hold must also be clear of Cindy at every pose she has while it lasts. When no base works, the hold's old arm poses are removed (grasp and base picks stay), the summary names the bar and the reason, and the hold counts as unsolved. Before, the old pose stayed and was exported. If the gripper itself collides at the grasp, no base can help and the summary says to pick another grasp. Esc or an error keeps the old pose.
 - Bars whose side is still the open-ground guess after the walk-through are flagged **"Side undecided — verify the side"** in the summary popup; bars whose base could not reach its guide line because the ground ran out before the standoff are listed separately. The per-bar diagnosis is printed to the command line.
 - The two preview layers (base guides, base frames) are still cleared on **every** exit path: solved, ESC at any prompt, SaveAndExit, or an exception, so leftovers of an aborted single-bar run never survive a batch. The saved base frames on the bars are untouched.
 
@@ -623,11 +624,14 @@ three TCP points per side. Then run AssemblyTool mode twice, once per side.
 - The support-robot IK is now the SUPPORT flow of the single RSIKKeyframe
   button: picking a bar that needs holding (non-empty `supported_until`) and
   already has its assembly keyframe runs the support flow instead.
+- The collision-options prompt asks **BaseSearch** here too (the same remembered answer as for Cindy).
+  The picked base is tried first, as it is, and kept when it works. When it fails: **Optimised** searches around it
+  ([base_search.md](base_search.md) §6), **Random** tries random bases, **Single** stops (to place the robot by hand).
 - The old script's reusable pickers (two-phase grasp pick with the ghost
   gripper, base pick with the ghost support robot, dual-arm ghost bake)
   moved to `core/support_grasp_pick.py`; keyframe IO lives in
   `core/keyframe_store.py` and release validation in `core/process_planning.py`
-  (`release_check`, `hold_release_collisions`); the hold derivation (which robot
+  (`release_check`, `hold_collisions`), the solve in `core/support_base.py`; the hold derivation (which robot
   holds which bar until when) is `core/hold_schedule.py`.
 - Results are written to the split `KEY_SUPPORT_*` user-text keys on the
   held bar (robot name, base frame, grasp frame, approach + held configs) —
@@ -653,6 +657,11 @@ three TCP points per side. Then run AssemblyTool mode twice, once per side.
   export ("Export stopped, nothing was written") and the command history and the message box name each one, e.g.
   `B35 assembled: right wrist 1 is 0.46 mm from its tool (needs 1.0 mm)` (the box shows the first 12). It runs on
   Cindy's planning world (built on first use); if the check cannot run, the export stops too and says why.
+- **Collisions**: after writing, every pose of the plan (approach, assembled, hold, retreat, home, releases) is checked
+  for collisions of any robot, as CheckIK does (`ik_check.plan_collisions`; about a minute for 34 bars). The plan checks
+  (B) do not look for them. A collision does not stop the export: the final box opens with "DO NOT RUN THIS PLAN: ROBOTS
+  COLLIDE" and names each pose and pair, e.g. `B47 hold: robots/alice x robots/cindy/right_ur_arm_wrist_1_link`. Poses
+  that could not be checked are named too. The motions between the poses are not checked here.
 - **Range (From .. Until)**: the command first asks which bars to export. Enter, or `All` at any time, exports every
   bar; `FromBar` / `UntilBar` pick a range (click a bar, or type its id `B5` or step number `5`; the scene built up to
   that bar is shown for Accept / Repick; Enter then exports that range). Picker: `core/rhino_export_range.py`; the cut:

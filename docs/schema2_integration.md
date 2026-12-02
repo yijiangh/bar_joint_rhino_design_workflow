@@ -180,7 +180,7 @@ Rhino doc ──RhinoProcessSource(cache=sc.sticky)──► Process (same Geome
 | A bar where nothing tightens (not a ground bar, and no male half under its tools meets a built receiver; also a bar mixing a ground and a male half whose receiver is not built) is exported, with a problem line "nothing tightens (D10)"; `check_plan` then also fails it on B10 ("becomes built without an insert") | The old exporter refused such a bar. Exported, it still shows in Rhino and in RSCheckProcess, twice: the note and the B10 error. A bar mixing a ground and a male half is also listed (D9), with the per-arm rule |
 | `on` in targets: the mount, the support's linear approach, the retreats | Decision #2; B11 refuses `on` changing between movements |
 | Hold releases get a `leave` movement (free, target null) before the robot drives away | The role table of the format (§3.1) |
-| A hold candidate must clear its release scene, during the solve (RSIKKeyframe) and the support pass (RSIKKeyframeAll) | Decision #4: the second hold scene; replaces the legacy partial release check |
+| A hold candidate must clear its release scene and every pose Cindy has while it lasts, during the solve (RSIKKeyframe) and the support pass (RSIKKeyframeAll) | Decision #4: the second hold scene; replaces the legacy partial release check |
 | Stale against the document: action hashes only | `process.json` records the producer (commit, dirty, command), so its hash differs between any two exports |
 
 ## Known gaps

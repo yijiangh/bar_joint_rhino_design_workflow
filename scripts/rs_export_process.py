@@ -12,6 +12,10 @@ on that arm (`core.process_planning.bar_own_tool_gaps`, the bars CheckIK paints 
 the export stops and names each pose, e.g. "B35 assembled: right wrist 1 is 0.36 mm from its tool (needs 1.0 mm)". The
 check runs on Cindy's planning world (PyBullet); when it cannot run, the export stops too and says why.
 
+After the write it checks every pose of the plan for collisions of any robot (`core.ik_check.plan_collisions`, what
+CheckIK runs; about a minute for 34 bars). The plan checks (B) do not look for them. A collision does not stop the
+export: the files are there, and the final box opens with a warning that names each pose.
+
 First it asks which bars to export (`core.rhino_export_range`): Enter or All exports every bar; FromBar / UntilBar pick
 a range. A range export holds the bars up to Until and the actions of From..Until, the earlier bars built in its first
 state (`process_builder.cut_to_range`); the range goes into `producer.command`.
@@ -178,8 +182,10 @@ def _copy_sources(folder: str, config) -> None:
         shutil.copy2(path, source)
 
 
-#: The most wrong poses the stop message box lists; the command history has them all.
+#: The most wrong poses a message box lists; the command history has them all.
 _OWN_TOOL_BOX_LINES = 12
+#: rs.MessageBox: OK button with the warning icon.
+_WARNING_BOX = 48
 
 
 def _own_tool_errors(process) -> tuple:
@@ -229,6 +235,34 @@ def _stop_on_own_tool(process, command, config) -> bool:
     more = (f"\n... and {len(wrong) - len(shown)} more in the command history" if len(wrong) > len(shown) else "")
     rs.MessageBox(f"{head}\n\n" + "\n".join(shown) + more + f"\n\n{fix}", 0, command)
     return True
+
+
+def _collision_warning(process, command) -> tuple:
+    """Check every pose of the plan for collisions: ``(text for the command history, text for the box or "")``."""
+    print(f"{command}: checking every pose of the plan for collisions (about a minute for 34 bars) ...")
+    try:
+        with session_log.step("check the plan for collisions"):
+            from core import ik_check  # ? PyBullet: imported only for this check
+            hits, unchecked, poses = importlib.reload(ik_check).plan_collisions(process, sc.sticky, log=lambda *_: None)
+    except Exception as exc:  # noqa: BLE001 -- the box says so
+        session_log.caught(exc)
+        hits, unchecked, poses = [], [f"the whole plan: {type(exc).__name__}: {exc}"], 0
+    if not hits and not unchecked:
+        return f"Collisions: none at the {poses} poses of the plan", ""
+    full, box = [], []
+    for wrong, head in ((hits, f"DO NOT RUN THIS PLAN: ROBOTS COLLIDE at {len(hits)} pose(s)"),
+                        (unchecked, "NOT CHECKED FOR COLLISIONS")):
+        if wrong:
+            more = len(wrong) - _OWN_TOOL_BOX_LINES
+            full.append("\n  ".join([f"!!! {head}"] + wrong))
+            box.append("\n".join([head] + wrong[:_OWN_TOOL_BOX_LINES]
+                                 + ([f"... and {more} more in the command history"] if more > 0 else [])))
+    if hits:
+        fix = ("Solve these bars again with RSIKKeyframe (at a hold or release: the support robot of the held bar), "
+               "then export again.")
+        full.append(f"  {fix}")
+        box.append(fix)
+    return "\n".join(full), "\n\n".join(box)
 
 
 def export(command: str = "RSExportProcess") -> None:
@@ -312,13 +346,16 @@ def export(command: str = "RSExportProcess") -> None:
         lines.append(f"MoCap: {n_markers} markers labelled on layer '{config.LAYER_MOCAP_MARKER_LABELS}'")
     lines += stale_ik_lines(stale)
     lines.append(f"Wrist 1 against its tool: every saved pose keeps {1000.0 * float(config.OWN_TOOL_MIN_GAP_M):.1f} mm")
-    print("\n".join(lines))
+    # ? On the document's process, as the wrist 1 check above. Last in the history, first in the box.
+    collision_text, collision_box = _collision_warning(result.process, command)
+    print("\n".join(lines + [collision_text]))
     stale_note = (f"\n\nSTALE IK on {len(stale)} bar(s) (plan check B15): their saved robot poses no longer reach "
                   "the bars' tools. Re-run RSIKKeyframe on them, then export again." if stale else "")
-    rs.MessageBox(f"Wrote {folder}\n\n{len(written.actions)} actions ({solved}/{jointing} bars with IK), "
+    rs.MessageBox((f"{collision_box}\n\n\n" if collision_box else "")
+                  + f"Wrote {folder}\n\n{len(written.actions)} actions ({solved}/{jointing} bars with IK), "
                   f"{len(result.problems)} note(s)\nA passed; B {len(report.errors)} error(s), "
                   f"{len(report.warnings)} warning(s){stale_note}\n\nDetails in the command history.",
-                  0, command)
+                  _WARNING_BOX if collision_box else 0, command)
 
 
 if __name__ == "__main__":

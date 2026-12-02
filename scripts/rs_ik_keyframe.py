@@ -90,6 +90,7 @@ from core import reach_viz as _reach_viz_module
 from core import rhino_tool_place as _rhino_tool_place_module
 from core import rhino_walkable_ground as _rhino_walkable_ground_module
 from core import support_grasp_pick as _support_grasp_pick_module
+from core import support_base as _support_base_module
 from core import support_ik as _support_ik_module
 from core import process_builder as _process_builder_module
 from core import process_display as _process_display_module
@@ -206,6 +207,8 @@ def _reload_runtime_modules():
     ik_json_log = importlib.reload(_ik_json_log_module)
     base_tolerance = importlib.reload(_base_tolerance_module)
     ik_check = importlib.reload(_ik_check_module)
+    global support_base
+    support_base = importlib.reload(_support_base_module)
 
 
 _reload_runtime_modules()
@@ -1089,13 +1092,13 @@ _POST_OPTIMIZE_KEY = "bar_joint:post_optimize"
 BASE_SEARCH_MODES = (("Single", "single"), ("Random", "sample"), ("Optimised", "optimise"))
 
 
-def _ask_collision_options(env_count: int = 0, offer_base_search: bool = False):
+def _ask_collision_options(env_count: int = 0, offer_base_search: bool = False, offer_post: bool = True):
     """Prompt for IK collision flags + the robot mesh display mode (+ the base search).
 
     Returns ``(collisions, mesh_mode)`` or ``None`` on cancel; with ``offer_base_search`` also a
     ``BaseSearch`` choice as a 3rd value, the mode of `_solve_chain_with_sampling` (``"single"`` /
     ``"sample"`` / ``"optimise"``, see ``BASE_SEARCH_MODES``), and a ``PostOptimize`` toggle as a 4th
-    (bool, see `_post_optimize`). ``Collisions`` is one switch: on, every pair the core lists is checked
+    (bool, see `_post_optimize`; not asked with ``offer_post`` off, for the support robots). ``Collisions`` is one switch: on, every pair the core lists is checked
     (the robot against itself, its tools, the bars, the obstacles and the other robots).
     RSIKKeyframe and RSIKKeyframeAll both ask it here, so one answer means the same in both;
     the last answers are remembered for the session (first defaults: ``config.IK_BASE_SEARCH``,
@@ -1122,7 +1125,8 @@ def _ask_collision_options(env_count: int = 0, offer_base_search: bool = False):
         search_option = go.AddOptionList("BaseSearch", [name for name, _mode in BASE_SEARCH_MODES], search_index)
         opt_post = Rhino.Input.Custom.OptionToggle(
             bool(sc.sticky.get(_POST_OPTIMIZE_KEY, getattr(config, "IK_POST_OPTIMIZE", False))), "Off", "On")
-        go.AddOptionToggle("PostOptimize", opt_post)
+        if offer_post:
+            go.AddOptionToggle("PostOptimize", opt_post)
     go.AcceptNothing(True)
     while True:
         result = session_log.ask(go)
@@ -3488,130 +3492,33 @@ def _inspect_support_candidates(sr_planner, sr_view, template_state, base_frame_
 
 
 @session_log.timed()
-def _solve_support_pair_with_sampling(
-    sr_planner,
-    template_state,
-    seed_base_frame_mm,
-    tool0_grasp_mm,
-    brep_id,
-    heading_mm,
-    collisions,
-    viz=None,
-    check=None,
-):
-    """Solve the HELD then the APPROACH keyframe, sampling bases on failure.
-
-    Per base attempt: solve IK for the flange AT the grasp (held); if that
-    works, solve the approach pose (grasp backed off along tool0 -Z by
-    ``SUPPORT_LM_DISTANCE_MM``) seeded from the held configuration, so the
-    two configs sit on the same IK branch and the linear approach between
-    them stays short. Both must succeed at the SAME base.
-
-    Args:
-        sr_planner: the support robot's planner (cell pushed).
-        template_state (RobotCellState): scene state to fork per attempt.
-        seed_base_frame_mm (np.ndarray): the user-picked base (first attempt).
-        tool0_grasp_mm (np.ndarray): flange pose at the grasp, world mm.
-        brep_id: WalkableGround object id for snapping base samples.
-        heading_mm (np.ndarray): heading point fixing sampled bases' +X.
-        collisions (bool): check collisions (the Collisions option).
-        viz: optional ``IKSampleVizConduit`` -- the ghost robot is moved to
-            each attempt's base before solving and a success/fail marker is
-            added after, so the user can see which bases were tried.
+def _solve_support_hold(process, bar, planner, template_state, cell, seed_base_frame_mm, tool0_mm, brep_id, *,
+                        collisions, base_search_mode, viz):
+    """`support_base.solve_hold` on the picked ground, with the ghost robot and a marker at every base it tries.
 
     Returns:
-        tuple: ``(held_state, approach_state, used_base_frame_mm)`` or
-        ``(None, None, None)`` when every attempt failed.
+        tuple: (support_base.Solved, "") or (None, why not).
     """
-    check_collision = bool(collisions)
-    approach_tool0_mm = keyframe_store.approach_tool0_from_grasp(tool0_grasp_mm)
+    walkable = rhino_walkable_ground._walkable_np
+    soups = [walkable._mesh_to_soup(rhino_walkable_ground.brep_to_compas_mesh(brep_id))]
 
-    attempts = [np.asarray(seed_base_frame_mm, dtype=float)]
-    brep = support_grasp_pick.as_brep(brep_id)
-    for offset in _sample_base_offsets(config.IK_BASE_SAMPLE_MAX_ITER, config.IK_BASE_SAMPLE_RADIUS):
-        sample_origin_mm = attempts[0][:3, 3] + offset
-        snapped_origin, normal = support_grasp_pick.snap_to_brep(brep, sample_origin_mm)
-        if snapped_origin is None:
-            continue
-        try:
-            sample_frame = support_grasp_pick.frame_from_origin_normal_heading(
-                snapped_origin, normal, heading_mm
-            )
-        except RuntimeError:
-            continue
-        attempts.append(sample_frame)
+    def on_try(_label, base_mm):
+        viz.set_ghost_xform(np_mm_to_xform(base_mm))
 
-    # Force redraws on while the viz drives the ghost preview; the caller may
-    # have suspended them, which would otherwise swallow the conduit updates.
-    prev_redraw = rs.EnableRedraw(True) if viz is not None else None
+    def on_result(label, base_mm, ok):
+        if label != "seed":  # the seed arrow marks it already
+            origin_doc, x_doc, _z = _frame_mm_to_doc_marker(base_mm)
+            viz.add_tried(origin_doc, x_doc, success=ok)
 
-    total = len(attempts)
+    # Redraws on while the ghost moves: the caller may have suspended them, which would swallow its updates.
+    prev_redraw = rs.EnableRedraw(True)
     try:
-        for idx, base_frame in enumerate(attempts):
-            label = "seed" if idx == 0 else f"sample {idx}/{total - 1}"
-            origin = base_frame[:3, 3]
-            print(
-                f"RSIKKeyframe(support): trying base ({label}) at "
-                f"({origin[0]:.1f}, {origin[1]:.1f}, {origin[2]:.1f}) mm ..."
-            )
-            if viz is not None:
-                viz.set_ghost_xform(np_mm_to_xform(base_frame))
-            held_state = support_ik.solve_support_ik(
-                sr_planner,
-                template_state,
-                base_frame,
-                tool0_grasp_mm,
-                check_collision=check_collision,
-                verbose_pairs=check_collision,
-            )
-            approach_state = None
-            if held_state is not None:
-                # Approach seeded from the held config (same branch, short move).
-                approach_state = support_ik.solve_support_ik(
-                    sr_planner,
-                    held_state,
-                    base_frame,
-                    approach_tool0_mm,
-                    check_collision=check_collision,
-                )
-            solved = held_state is not None and approach_state is not None
-            found = []
-            if solved and check is not None:
-                # The candidate must also clear its release scene (what was built while it held).
-                try:
-                    found = check(base_frame, held_state, approach_state)
-                except Exception as exc:  # noqa: BLE001 -- a failed check must not stop the sampling
-                    session_log.caught(exc)
-                    found = [f"release check failed ({type(exc).__name__}: {exc})"]
-                solved = not found
-            # Marker for every sampled base (idx 0 is the seed, already marked
-            # by the seed arrow), so the tried/failed history stays on screen.
-            if viz is not None and idx > 0:
-                sample_origin_doc, sample_x_doc, _z = _frame_mm_to_doc_marker(base_frame)
-                viz.add_tried(sample_origin_doc, sample_x_doc, success=solved)
-            if held_state is None:
-                print(f"RSIKKeyframe(support): [x] held IK failed ({label}).")
-                continue
-            if approach_state is None:
-                print(f"RSIKKeyframe(support): [x] held OK but approach failed ({label}).")
-                continue
-            if found:
-                print(f"RSIKKeyframe(support): [x] held + approach solved but collide in the release scene "
-                      f"({label}): {'; '.join(found)}")
-                continue
-            print(
-                f"RSIKKeyframe(support): [OK] held + approach solved on attempt "
-                f"{idx + 1}/{total} ({label})."
-            )
-            return held_state, approach_state, base_frame
+        return support_base.solve_hold(
+            process, sc.sticky, bar, planner, template_state, cell, seed_base_frame_mm, tool0_mm, soups,
+            mode=base_search_mode, collisions=bool(collisions), stop=escape_pressed, on_try=on_try,
+            on_result=on_result, log=lambda line: print(f"RSIKKeyframe(support): {line}"))
     finally:
-        if prev_redraw is not None:
-            rs.EnableRedraw(prev_redraw)
-    print(
-        f"RSIKKeyframe(support): [X] all {total} base attempt(s) failed. Consider "
-        "increasing IK_BASE_SAMPLE_RADIUS / IK_BASE_SAMPLE_MAX_ITER, or re-pick the grasp."
-    )
-    return None, None, None
+        rs.EnableRedraw(prev_redraw)
 
 
 @session_log.timed()
@@ -3732,30 +3639,21 @@ def _run_support_flow(bar_id: str, bar_oid, stack, after):
             return
 
         env_token = highlight_env.highlight_env_for_ik(bar_id)
-        collision_opts = _ask_collision_options(env_count=len(process.bodies))
+        collision_opts = _ask_collision_options(env_count=len(process.bodies), offer_base_search=True,
+                                                offer_post=False)
         if collision_opts is None:
             return
-        collisions, mesh_mode = collision_opts
+        collisions, mesh_mode, base_search_mode, _post = collision_opts
 
-        # * ---- 6. Base + solve loop: pick a base, solve held + approach with
-        # base sampling, and on failure let the user inspect the candidates and
+        # * ---- 6. Base + solve loop: pick a base, solve held + approach at the bases BaseSearch gives
+        # (Single: the picked one only, as it is), and on failure let the user inspect the candidates and
         # retry the same or a new base (mirrors the assembly flow).
         seed_base_frame = None
-        heading_mm = None
-        def release_check(base_mm, held_st, approach_st):
-            """A candidate must clear the hold's release scene (the second of `hold.hold_scenes`)."""
-            joints = lambda st: support_ik.extract_group_config(st, config.SUPPORT_GROUP, sr_cell)  # noqa: E731
-            held_j, approach_j = (dict(zip(j["joint_names"], j["joint_values"]))
-                                  for j in (joints(held_st), joints(approach_st)))
-            return process_planning.hold_release_collisions(
-                process, sc.sticky, f"bars/{bar_id}", process_source.pose_from_mm(base_mm), held_j, approach_j)
-
         # The support robot's own ghost meshes drive the base pick and the sampling viz.
         sampling_ghost_meshes = _ghost_meshes(hold_scene, robot_id, SUPPORT_SOLVE_LAYER_KEY, mesh_mode)
-        held_state = approach_state = used_base = None
         while True:
             if seed_base_frame is None:
-                _origin_mm, _normal, heading_mm, seed_base_frame = (
+                _origin_mm, _normal, _heading_mm, seed_base_frame = (
                     support_grasp_pick.pick_base_frame_on_walkable(brep_id, robot_name, sampling_ghost_meshes)
                 )
                 if seed_base_frame is None:
@@ -3775,21 +3673,20 @@ def _run_support_flow(bar_id: str, bar_oid, stack, after):
             )
             try:
                 print(f"RSIKKeyframe(support): solving {robot_name}'s held + approach IK ...")
-                held_state, approach_state, used_base = _solve_support_pair_with_sampling(
-                    sr_planner, template_state, seed_base_frame,
-                    tool0_mm, brep_id, heading_mm, collisions,
-                    viz=viz, check=release_check if collisions else None,
+                solved, why = _solve_support_hold(
+                    process, f"bars/{bar_id}", sr_planner, template_state, sr_cell, seed_base_frame, tool0_mm, brep_id,
+                    collisions=collisions, base_search_mode=base_search_mode, viz=viz,
                 )
                 # Drop the moving ghost but keep the circle + markers on screen.
                 viz.set_ghost_xform(None)
-                if held_state is not None:
+                if solved is not None:
                     break
 
                 while True:
                     action = _ask_chain_failure(
                         allow_inspect=True,
                         prompt=(
-                            f"{robot_name}'s support IK failed at every sampled base. "
+                            f"{robot_name}'s support IK failed: {why}. "
                             "Inspect candidates, retry the same base, retry a new base, or give up"
                         ),
                     )
@@ -3809,24 +3706,20 @@ def _run_support_flow(bar_id: str, bar_oid, stack, after):
             if action == "retry_new_base":
                 print("RSIKKeyframe(support): retrying with a different base frame.")
                 seed_base_frame = None
-                heading_mm = None
                 continue
             print("RSIKKeyframe(support): gave up after the IK failure.")
             return
 
-        held_cfg = support_ik.extract_group_config(held_state, config.SUPPORT_GROUP, sr_cell)
-        approach_cfg = support_ik.extract_group_config(approach_state, config.SUPPORT_GROUP, sr_cell)
-
         # * ---- 7. Preview + accept -> write the split keys. The release is checked
         # in its own moment (core release check) once the keyframe is saved.
-        _render_support_pose(sr_view, held_state, mesh_mode)
+        _render_support_pose(sr_view, solved.held_state, mesh_mode)
         print(f"RSIKKeyframe(support): {robot_name}'s held pose reachable. Previewing...")
 
         if _ask_accept_support(
             f"Accept {robot_name}'s support keyframe and save it on bar {bar_id}"
         ):
             keyframe_store.write_bar_support_keyframe(
-                bar_oid, robot_name, used_base, grasp_mm, approach_cfg, held_cfg,
+                bar_oid, robot_name, solved.base_mm, grasp_mm, solved.approach, solved.held,
             )
             print(
                 f"RSIKKeyframe(support): saved {robot_name}'s support keyframe "

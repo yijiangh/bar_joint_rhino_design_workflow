@@ -179,6 +179,17 @@ def write_bar_support_keyframe(bar_oid, robot_name: str, base_frame_world_mm, gr
     rs.SetUserText(bar_oid, config.KEY_SUPPORT_IK_HELD, json.dumps(held_cfg))
 
 
+def drop_support_joints(bar_oid) -> None:
+    """Remove a hold's solved arm poses and keep its picks (grasp and base): the hold is unsolved again.
+
+    For a hold that could not be solved again: its old pose would otherwise still be exported.
+    """
+    rs = _rs()
+    for key in (config.KEY_SUPPORT_IK_APPROACH, config.KEY_SUPPORT_IK_HELD):
+        if rs.GetUserText(bar_oid, key):
+            rs.SetUserText(bar_oid, key)  # the 2-argument form deletes the key
+
+
 def approach_tool0_from_grasp(tool0_world_mm) -> np.ndarray:
     """The support flange's approach pose: the grasp pose backed off along its own −z by `SUPPORT_LM_DISTANCE_MM`.
 

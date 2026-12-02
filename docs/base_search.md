@@ -171,7 +171,28 @@ Until 30 Nov 2026 CC.2 was part of the once-only check. Because CC.2 pairs the r
 base overlapping Alice or Belle then ruled out every base of the search ("the robot collides with itself at home,
 whatever the base"): B165, B39, B47 and B48 failed with 0 proposals, although each had a working base nearby.
 
-## 6. Reading the debug trace
+## 6. The support robots (Alice, Belle)
+
+A hold's base is found by the same search (`core/support_base.py`, for RSIKKeyframe's support flow and RSIKKeyframeAll's
+support pass), with these differences:
+
+- **One arm, two targets**: the flange at the grasp and at the approach, so $E$ is the mean of two terms.
+- **Arm at home**: the SRDF's stow pose (`SUPPORT_STOW_CONF_6`). The process has no home for these robots.
+- **The scene while searching** is the moment the gripper closes: Cindy still holds the bar at its assembled pose.
+- **The way out** is also asked where the robot leaves the hold, with what was built meanwhile in place.
+- **Accepting a base**: the arm reaches the grasp and then the approach without a collision, the hold is clear where it
+  is let go, and it is clear at every pose Cindy has while it lasts (`process_planning.hold_collisions`). Cindy's later
+  bars are usually solved before the hold moves.
+- **No collision move and no margin** here: the first base that works is taken.
+
+**The grasp can be the problem.** It fixes where the gripper is. When the first base fails, the gripper is checked on its
+own (`hold_grasp_collisions`); if it hits something, the search ends and says so, because no base can help. In
+export_autosolve_2 Alice's gripper on B47 is 8 mm inside Cindy's right wrist 1.
+
+The picked or saved base is always tried first, as it is, and kept when it works. A missing way out is only printed for
+it. The search starts when it fails. With `BaseSearch = Single` nothing else is tried.
+
+## 7. Reading the debug trace
 
 `DEBUG_BASE_SEARCH_TRACE = True` draws, for the last search:
 

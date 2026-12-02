@@ -406,7 +406,7 @@ def _ask_start_base(n_saved, n_total):
 
 @session_log.timed()
 def _solve_one(process, ctx, collisions, base_search="single", soups=None, moved=None, tight=None,
-               post_optimize=False):
+               post_optimize=False, margins=None):
     """Solve one bar's chain on Cindy's mirror, from the process's scenes, at its placed base. True on success.
 
     Args:
@@ -420,9 +420,11 @@ def _solve_one(process, ctx, collisions, base_search="single", soups=None, moved
             came too close to its own tool there (``ikf._own_tool_check``): such a chain is not saved.
         post_optimize (bool): the PostOptimize toggle (``ikf._post_optimize``): also move the base as
             ResolveCollision does. The branch with the most clearance is taken either way.
+        margins (dict | None): gets bar id -> the certified margin of its new base in sigmas, None when it could not be
+            measured (``ikf._certify``). Not with collisions off.
     """
     bar_id, curve, base_frame = ctx[0], ctx[1], ctx[2]
-    too_close_at = []
+    too_close_at, margin = [], []
     try:
         mirror, movements = ikf.process_planning.keyframe_movements(process, sc.sticky, f"bars/{bar_id}")
         scene = process.scene_at(ikf.process_planning.movement(process, f"bars/{bar_id}", "J", "J_transfer"))
@@ -435,7 +437,7 @@ def _solve_one(process, ctx, collisions, base_search="single", soups=None, moved
                 viz=None, urdf=process.robots[robot_id].urdf,
                 base_search=base_search, soups=soups, command=f"RSIKKeyframeAll: {bar_id}",
                 scene=scene, robot_id=robot_id, tight_out=too_close_at,
-                process=process, bar=f"bars/{bar_id}", post_optimize=post_optimize,
+                process=process, bar=f"bars/{bar_id}", post_optimize=post_optimize, margin_out=margin,
             )
         if solved is not None and moved is not None:
             placed_at = np.asarray(base_frame, dtype=float)
@@ -453,7 +455,27 @@ def _solve_one(process, ctx, collisions, base_search="single", soups=None, moved
         return False
     ikf._write_assembly_base_frame(curve, used_base)
     ikf._write_assembly_keyframes(curve, solved["M1"], solved["M2"], solved["M3"], mirror.cell)
+    if margins is not None and margin:
+        margins[bar_id] = margin[-1]
     return True
+
+
+def _margin_lines(margins) -> str:
+    """The popup's lines on the certified margins: the bars under ``config.BASE_TOLERANCE_WARN_SIGMA``, smallest first."""
+    if not margins:
+        return ""
+    warn = float(ikf.config.BASE_TOLERANCE_WARN_SIGMA)
+    measured = {bar_id: sigmas for bar_id, sigmas in margins.items() if sigmas is not None}
+    small = sorted((sigmas, bar_id) for bar_id, sigmas in measured.items() if sigmas < warn)
+    lines = [f"Base margin: {len(measured) - len(small)} of {len(margins)} solved bar(s) hold {warn:.0f} sigma or more."]
+    if small:
+        lines.append(f"  Under it: {len(small)}  " + ", ".join(f"{bar_id} {sigmas:.1f}" for sigmas, bar_id in small))
+        lines.append("  (how far the drive may miss the base before an arm pose fails; what fails first is in the "
+                     "command history.)")
+    unknown = sorted(set(margins) - set(measured))
+    if unknown:
+        lines.append(f"  Could not be measured: {', '.join(unknown)}")
+    return "\n".join(lines)
 
 
 @session_log.timed()
@@ -1062,6 +1084,7 @@ def main():
         # bases after it). Esc stops the batch before the next bar: what is
         # solved stays solved, the rest is not tried.
         solved_ids, failed_ids, not_tried, moved, tight = [], [], [], [], []
+        margins = {}  # bar id -> the certified margin of its new base, sigmas
         total = len(placed)
         print(f"RSIKKeyframeAll: solving {total} bar(s); press Esc to stop after the bar in progress.")
         _escape_pressed()  # forget an Esc from the prompts before
@@ -1078,7 +1101,7 @@ def main():
                          if base_search == "optimise" else None)
             ok = _solve_one(process, ctx, collisions,
                             base_search=base_search, soups=bar_soups, moved=moved, tight=tight,
-                            post_optimize=post_optimize)
+                            post_optimize=post_optimize, margins=margins)
             if ok:
                 solved_ids.append(bar_id)
                 paint_bar(curve, COLOR_HAS_IK)
@@ -1123,6 +1146,10 @@ def main():
             msg += (f"\n\nSTOPPED by Esc. Not tried: {len(not_tried)}  {', '.join(not_tried)}\n"
                     "  (they keep the base they had before this run; the support holds were not re-solved either. "
                     "Run the command again for them.)")
+        if margins:
+            margin_text = _margin_lines(margins)
+            print("RSIKKeyframeAll: " + margin_text)
+            msg += "\n\n" + margin_text
         if moved:
             msg += ("\n\nSolved at another base, NOT the placed one (the new base is saved on the bar):\n"
                     + "\n".join(f"  {b}: moved {mm:.0f} mm, turned {deg:.0f} deg" for b, mm, deg in moved))

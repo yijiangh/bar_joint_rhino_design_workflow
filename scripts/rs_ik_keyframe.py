@@ -50,6 +50,7 @@ import contextlib
 import importlib
 import os
 import sys
+import time
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 if SCRIPT_DIR not in sys.path:
@@ -72,6 +73,8 @@ import scriptcontext as sc
 from core import base_guide_geom as _base_guide_geom_module
 from core import base_guide_viz as _base_guide_viz_module
 from core import base_nudge as _base_nudge_module
+from core import base_tolerance as _base_tolerance_module
+from core import ik_check as _ik_check_module
 from core import ik_json_log as _ik_json_log_module
 from core import base_region_viz as _base_region_viz_module
 from core import base_search as _base_search_module
@@ -199,8 +202,10 @@ def _reload_runtime_modules():
     # ResolveCollision's base nudge (after base_search and process_planning, which it uses).
     global base_nudge
     base_nudge = importlib.reload(_base_nudge_module)
-    global ik_json_log
+    global ik_json_log, ik_check, base_tolerance
     ik_json_log = importlib.reload(_ik_json_log_module)
+    base_tolerance = importlib.reload(_base_tolerance_module)
+    ik_check = importlib.reload(_ik_check_module)
 
 
 _reload_runtime_modules()
@@ -1663,6 +1668,43 @@ def warn_slow_ik_backend(command):
             "Setup: README, section 'Analytical IK solver (ssik)'.", 48, command)
 
 
+def _certify(planner, movements, solved, base_mm, *, parts, robot_id, command="RSIKKeyframe", run=None):
+    """Measure and print how far the drive may miss a solved base before its arm poses fail; always, after every solve.
+
+    CheckIK's tolerance (`ik_check.chain_tolerance`, 5 to 10 s), for the chain about to be shown or saved. It only tells:
+    a small margin is a warning, not a refusal.
+
+    Returns:
+        float | None: The margin in sigmas (capped at `base_tolerance.K_MAX`), None when it could not be measured.
+    """
+    started = time.perf_counter()
+    try:
+        with session_log.step("certify the base"):
+            result, sigma, why = ik_check.chain_tolerance(
+                planner, sc.sticky, robot_id, movements, parts.scenes,
+                {role: solved[role].robot_configuration.copy() for role in base_nudge.ROLES}, base_mm, parts.home,
+                log=lambda line: print(f"{command}: {line}"))
+    except Exception as exc:  # noqa: BLE001 -- never lose a solved chain to its measurement
+        session_log.caught(exc)
+        print(f"{command}: the base's margin could not be measured ({type(exc).__name__}: {exc}).")
+        return None
+    warn = float(config.BASE_TOLERANCE_WARN_SIGMA)
+    print(f"{command}: {'WARNING: small margin' if result.k < warn else 'margin'}: the base may miss its spot by "
+          f"{base_tolerance.words(result.k, sigma)}" + (f"; just outside it, {why}" if why else "") + ".")
+    if run is not None:
+        run.margin(result, why, time.perf_counter() - started)
+    return float(result.k)
+
+
+def _margin_note(sigmas) -> str:
+    """A margin for a preview prompt, e.g. "; margin 0.3 sigma, under 2"; "" when there is none."""
+    if sigmas is None:
+        return ""
+    warn = float(config.BASE_TOLERANCE_WARN_SIGMA)
+    return (f"; margin {'at least ' if sigmas >= base_tolerance.K_MAX else ''}{sigmas:.1f} sigma"
+            + (f", under {warn:.0f}" if sigmas < warn else ""))
+
+
 #: `_solve_chain_ranked`'s reasons in words, for the JSON log.
 _WHY_WORDS = {"tight": "wrist 1 too close to its tool", "close": "too little clearance", "collides": "overlaps",
               "reach": "no chain", "fixed": "a tool at its target overlaps something"}
@@ -1673,7 +1715,7 @@ def _solve_chain_with_sampling(planner, movements, seed_base_frame_mm,
                                brep_id, heading_mm, collisions,
                                viz=None, urdf=None, base_search="single", soups=None, command="RSIKKeyframe",
                                *, scene, robot_id, tight_out=None, process=None, bar=None, post_optimize=False,
-                               tried_out=None, chain_cache=None):
+                               tried_out=None, chain_cache=None, margin_out=None):
     """Solve the M1->M2->M3 IK chain at the bases that ``base_search`` gives, until one works.
 
     The ONE base search of both RSIKKeyframe and RSIKKeyframeAll (``BaseSearch`` in
@@ -1735,6 +1777,8 @@ def _solve_chain_with_sampling(planner, movements, seed_base_frame_mm,
         tried_out (list | None): gets ``(label, base frame)`` of every base tried, in order, the seed first (also
             the ones skipped as out of reach or with the arms at home hitting something), for InspectCandidates.
         chain_cache (dict | None): InspectCandidates' cache: the ranked solve puts each base's chains there.
+        margin_out (list | None): gets the certified margin of the base handed back, in sigmas (`_certify`), or None
+            when it could not be measured. Nothing with collisions off.
 
     Returns:
         tuple: ``(solved_states, used_base_frame_mm)`` on success where
@@ -1925,6 +1969,11 @@ def _solve_chain_with_sampling(planner, movements, seed_base_frame_mm,
                         print(f"{command}: post-optimise failed ({type(exc).__name__}: {exc}); keeping the solved "
                               "chain.")
                 run.solved(solved, base_frame, solved_at)
+                if process is not None and check_collision:
+                    sigmas = _certify(planner, movements, solved, base_frame, parts=shared.parts, robot_id=robot_id,
+                                      command=command, run=run)
+                    if margin_out is not None:
+                        margin_out.append(sigmas)
                 return solved, base_frame
             print(f"RSIKKeyframe: [x] chain IK failed on attempt {idx + 1} ({label}).")
     finally:
@@ -2839,11 +2888,12 @@ def _resolve_collision(planner, movements, seed_mm, chain, index, count, ctx):
         # ? Shown, not refused: the user looks at this base and decides.
         print("RSIKKeyframe: ResolveCollision: WARNING: no straight way out of this base, backward or forward.")
         room_note += "; NO STRAIGHT WAY OUT"
+    margin_note = _margin_note(_certify(planner, movements, solved, frame, parts=parts, robot_id=ctx.robot_id))
     if moved_from_seed:
         prompt = (f"IK preview at the resolved base: {_move_words(seed_mm, frame, turned_deg)} from the base inspected"
-                  f"{room_note}. Accept saves this base and the keyframes")
+                  f"{room_note}{margin_note}. Accept saves this base and the keyframes")
     else:
-        prompt = f"IK preview at the base inspected, on {label}. Accept saves the keyframes"
+        prompt = f"IK preview at the base inspected, on {label}{margin_note}. Accept saves the keyframes"
     action = ctx.preview(solved, prompt)
     if action == "back":
         print(back)
@@ -4049,13 +4099,14 @@ def _main(stack, after):
                 print("RSIKKeyframe: solving M1->M2->M3 IK chain ...")
                 too_close_at = []
                 tried_bases = []  # every base the solve tried, for InspectCandidates' NextBase / PrevBase
+                margins = []  # the certified margin of the base that solved
                 solved, used_base = _solve_chain_with_sampling(
                     planner, movements, seed_base_frame,
                     brep_id, heading_mm, collisions,
                     viz=viz, urdf=process.robots[robot_id].urdf, base_search=base_search_mode,
                     scene=scene, robot_id=robot_id, tight_out=too_close_at,
                     process=process, bar=bar, post_optimize=post_optimize,
-                    tried_out=tried_bases, chain_cache=inspect_cache,
+                    tried_out=tried_bases, chain_cache=inspect_cache, margin_out=margins,
                 )
                 # Drop the moving ghost robot but keep the circle + tried markers +
                 # seed arrow, so the "what was tried" history stays on screen without
@@ -4137,6 +4188,7 @@ def _main(stack, after):
                         moved = _move_words(seed_base_frame, used_base, _turn_deg(seed_base_frame, used_base))
                         print(f"RSIKKeyframe: the chain solved at a base {moved} from yours.")
                         prompt = f"IK preview at a base {moved} from yours. " + prompt[len("IK preview ready. "):]
+                    prompt += _margin_note(margins[-1] if margins else None)
                     while True:
                         action = _preview_solved(
                             solved, movements, scene, robot_id, mesh_mode, prompt,
@@ -4158,8 +4210,11 @@ def _main(stack, after):
                             continue
                         solved, stored_base = better, better_base
                         moved = _move_words(used_base, stored_base, _turn_deg(used_base, stored_base))
+                        certify_ctx = SimpleNamespace(parts=None, process=process, bar=bar, robot_id=robot_id)
+                        sigmas = _certify(planner, movements, solved, stored_base, robot_id=robot_id,
+                                          parts=_nudge_parts(planner, certify_ctx, movements))
                         prompt = (f"IK preview, optimized: {moved} from where the chain solved. Accept saves this "
-                                  "base and the keyframes")
+                                  "base and the keyframes" + _margin_note(sigmas))
             finally:
                 rs.EnableRedraw(True)
                 # Tear down this attempt's sampling viz now that the user has seen it

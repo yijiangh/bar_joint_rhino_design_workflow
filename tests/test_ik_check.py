@@ -202,3 +202,21 @@ def test_an_unsolved_held_bar_misses_both():
 def test_a_held_bar_solved_for_assembly_only_misses_its_support_ik():
     (line,) = ik_check.missing_keyframes(True, False, "alice")
     assert line.startswith("support (alice): no IK yet")
+
+
+def test_esc_leaves_the_remaining_bars_unmeasured_and_says_so(monkeypatch):
+    from types import SimpleNamespace
+
+    import numpy as np
+    from core import base_tolerance, ik_check, keyframe_store
+
+    reports = [SimpleNamespace(bar_id=f"B{i}", seq=i, stale=i == 1, tolerance=None, tolerance_line="") for i in range(1, 5)]
+    monkeypatch.setattr(keyframe_store, "read_assembly_keyframe", lambda oid: {"base_frame_world_mm": np.eye(4)})
+    monkeypatch.setattr(ik_check, "base_tolerance_of", lambda *args, **kwargs: (
+        base_tolerance.Tolerance(2.5, None, 39), base_tolerance.SIGMA, ""))
+    asked = iter([False, True])  # Esc during the first measured bar; not asked again once stopped
+    ik_check.check_tolerances(None, {}, reports, {r.bar_id: (r.bar_id, r.seq) for r in reports},
+                              progress=lambda line: None, stop=lambda: next(asked))
+    assert [r.tolerance for r in reports] == [None, 2.5, None, None]
+    assert reports[0].tolerance_line == ""          # stale: skipped
+    assert [r.tolerance_line for r in reports[2:]] == ["not measured (Esc)"] * 2

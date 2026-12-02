@@ -426,13 +426,7 @@ def _failure_words(trial, band: float) -> str:
 
 
 def base_tolerance_of(process, store: dict, bar_id: str, base_mm, log=print) -> tuple:
-    """The tolerance of a bar's saved assembly base to the drive's error (`core.base_tolerance.certify`).
-
-    A moved base passes when the saved chain (approach, assembled, retreat; the bar held as the process has it) can be
-    followed there on its own IK branch, every pair the base can change keeps ``config.BASE_NUDGE_CLEARANCE_M``,
-    and the robot with its arms at home does not hit the scene: ResolveCollision's `base_nudge.ChainProbe`, so the
-    branch is followed by Newton's method from the saved joints. Only the three keyframe poses are checked, not the
-    straight motions between them; the walkable ground is not looked at.
+    """The tolerance of a bar's saved assembly base to the drive's error: `chain_tolerance` of its saved chain.
 
     Args:
         process: The document as a process (with this bar's IK).
@@ -447,13 +441,10 @@ def base_tolerance_of(process, store: dict, bar_id: str, base_mm, log=print) -> 
     Raises:
         ValueError: When a pose of the chain has no saved joints in the process.
     """
-    from husky_assembly_tamp.keyframe import dual_arm_ik
-
-    from core import base_nudge, base_tolerance, config, process_planning
+    from core import base_nudge, process_planning
 
     bar = f"bars/{bar_id}"
     robot_id = process.actions[f"{bar_id}_J"].robot
-    seed = np.asarray(base_mm, dtype=float)
     mirror, movements = process_planning.keyframe_movements(process, store, bar, log=log)
     configurations, scenes = {}, {}
     for role in base_nudge.ROLES:
@@ -463,31 +454,62 @@ def base_tolerance_of(process, store: dict, bar_id: str, base_mm, log=print) -> 
             raise ValueError(f"no saved joints at {base_nudge.POSES[role]}")
         configurations[role] = mirror.configuration(joints)
         scenes[role] = process.scene_at(movement)
-    chain = base_nudge.Chain(configurations, {})
+    with mirror.lend() as planner:
+        return chain_tolerance(planner, store, robot_id, movements, scenes, configurations, base_mm,
+                               process_planning.home_check(process, store, bar, log=log), log=log)
+
+
+def chain_tolerance(planner, store: dict, robot_id: str, movements, scenes, configurations, base_mm, home_check,
+                    log=print) -> tuple:
+    """The tolerance of a base to the drive's error, for one chain of arm poses there (`core.base_tolerance.certify`).
+
+    A moved base passes when the chain (approach, assembled, retreat; the bar held as the process has it) can be
+    followed there on its own IK branch, every pair the base can change keeps ``config.BASE_NUDGE_CLEARANCE_M``,
+    and the robot with its arms at home does not hit the scene: ResolveCollision's `base_nudge.ChainProbe`, so the
+    branch is followed by Newton's method from the chain's joints. Only the three keyframe poses are checked, not the
+    straight motions between them; the walkable ground is not looked at. 5 to 10 s.
+
+    Args:
+        planner: The robot's lent planner.
+        store: Where the planning worlds are kept.
+        robot_id: E.g. "robots/cindy".
+        movements: Role -> keyframe movement (`process_planning.keyframe_movements`).
+        scenes: Role -> the movement's core scene.
+        configurations: Role -> the robot's full compas configuration of the chain at this base.
+        base_mm: The base frame (4, 4), mm.
+        home_check: `process_planning.home_check` of the bar.
+
+    Returns:
+        tuple: As `base_tolerance_of`.
+    """
+    from husky_assembly_tamp.keyframe import dual_arm_ik
+
+    from core import base_nudge, base_tolerance, config
+
+    seed = np.asarray(base_mm, dtype=float)
+    chain = base_nudge.Chain(dict(configurations), {})
     clearance = float(config.BASE_NUDGE_CLEARANCE_M)
     band = clearance + 0.005  # pairs farther than this are not listed (they count as `band`)
     forward_mm, sideways_mm, turn_deg = (float(value) for value in config.BASE_TOLERANCE_SIGMA)
     sigma = (forward_mm, sideways_mm, float(np.radians(turn_deg)))
     failed = {}  # base frame -> its trial, of every base that failed
-    with mirror.lend() as planner:
-        rcell = planner.client.robot_cell
-        groups = dual_arm_ik.resolve_arm_groups(rcell)
-        arms = [list(rcell.get_configurable_joint_names(group)) for group in groups]
-        moving = base_nudge.base_groups(robot_id, rcell.robot_model, arms, movements["M2"].start_state)
-        probe = base_nudge.ChainProbe(
-            planner, store, robot_id, movements, scenes, chain, seed,
-            snap=lambda point: (np.asarray(point, dtype=float), None),
-            home_check=process_planning.home_check(process, store, bar, log=log),
-            depends=moving.depends, groups=groups, band=band, max_mm=np.inf, max_deg=np.inf,
-            branch_deg=float(config.BASE_NUDGE_MAX_BRANCH_DEG), log=log)
+    rcell = planner.client.robot_cell
+    groups = dual_arm_ik.resolve_arm_groups(rcell)
+    arms = [list(rcell.get_configurable_joint_names(group)) for group in groups]
+    moving = base_nudge.base_groups(robot_id, rcell.robot_model, arms, movements["M2"].start_state)
+    probe = base_nudge.ChainProbe(
+        planner, store, robot_id, movements, scenes, chain, seed,
+        snap=lambda point: (np.asarray(point, dtype=float), None), home_check=home_check,
+        depends=moving.depends, groups=groups, band=band, max_mm=np.inf, max_deg=np.inf,
+        branch_deg=float(config.BASE_NUDGE_MAX_BRANCH_DEG), log=log)
 
-        def check_many(frames) -> list:
-            trials = probe.many([base_nudge.nudge_of(seed, frame, probe.centre_mm, probe.rho_m) for frame in frames])
-            passed = [trial.allowed and trial.lowest(band) >= clearance for trial in trials]
-            failed.update((frame.tobytes(), trial) for frame, trial, ok in zip(frames, trials, passed) if not ok)
-            return passed
+    def check_many(frames) -> list:
+        trials = probe.many([base_nudge.nudge_of(seed, frame, probe.centre_mm, probe.rho_m) for frame in frames])
+        passed = [trial.allowed and trial.lowest(band) >= clearance for trial in trials]
+        failed.update((frame.tobytes(), trial) for frame, trial, ok in zip(frames, trials, passed) if not ok)
+        return passed
 
-        result = base_tolerance.certify(seed, check_many, sigma=sigma)
+    result = base_tolerance.certify(seed, check_many, sigma=sigma)
     why = ""
     if result.failing is not None:
         # * Where the failing base stands from the saved one, in the base's own axes, so it can be checked by hand.
@@ -498,7 +520,7 @@ def base_tolerance_of(process, store: dict, bar_id: str, base_mm, log=print) -> 
     return result, sigma, why
 
 
-def check_tolerances(process, store: dict, reports, bar_map: dict, progress=print) -> None:
+def check_tolerances(process, store: dict, reports, bar_map: dict, progress=print, stop=lambda: False) -> None:
     """Measure the assembly base's tolerance of every bar with a sound assembly keyframe; fills `BarIKReport.tolerance`.
 
     A stale bar is skipped: its saved chain no longer fits, so its tolerance would mean nothing.
@@ -507,13 +529,19 @@ def check_tolerances(process, store: dict, reports, bar_map: dict, progress=prin
         process, store: As `check_all`.
         reports: `check_all`'s reports.
         bar_map: ``{bar_id: (bar_oid, seq)}`` of the real bars.
+        stop: Asked before each bar; True (Esc) leaves the rest unmeasured, and their line says so.
     """
     import time
 
     from core import base_tolerance, keyframe_store
 
+    stopped = False
     for report in reports:
         if report.stale or report.bar_id not in bar_map:
+            continue
+        stopped = stopped or stop()
+        if stopped:
+            report.tolerance_line = "not measured (Esc)"
             continue
         keyframe = keyframe_store.read_assembly_keyframe(bar_map[report.bar_id][0])
         if keyframe is None:
@@ -536,6 +564,7 @@ __all__ = [
     "axis_angle_deg",
     "base_ground_error",
     "base_tolerance_of",
+    "chain_tolerance",
     "check_all",
     "check_tolerances",
     "check_support_keyframe",

@@ -513,6 +513,13 @@ three TCP points per side. Then run AssemblyTool mode twice, once per side.
   (so a crash mid-solve keeps it), but if the command then ends without Accept (GiveUp, Esc, a failed solve), the
   base the bar had before is written back: its saved keyframes belong to that base, and would otherwise be stale
   (plan check B15). SaveBaseAndExit keeps the picked base, as it says.
+- **Every solved base is certified** (RSIKKeyframe and RSIKKeyframeAll, collisions on, always): how far the drive may
+  miss the spot before an arm pose fails, with CheckIK's measurement (`ik_check.chain_tolerance`, see CheckIK step 7
+  for what it checks). A few seconds per bar, after the post-optimise, so it is the base that is shown or saved. The
+  command line says the margin in sigmas and what fails first, with `WARNING` under `config.BASE_TOLERANCE_WARN_SIGMA`
+  (2 sigma). RSIKKeyframe also puts it in the preview's prompt, again after Optimize and after ResolveCollision.
+  RSIKKeyframeAll's popup lists the bars under 2 sigma, smallest first; the JSON log has it as `margin`. It only
+  tells: a base with a small margin is still offered and saved.
 - **When the chain fails: InspectCandidates.** (ssik and Collisions on.) After the base search gives up, the prompt
   offers `InspectCandidates / RetrySameBase / RetryNewBase / GiveUp`. InspectCandidates shows the ranked solve's own
   table (`base_nudge.chain_table`): every chain of IK branches (one per approach pair, up to 64), clearest first, so
@@ -705,7 +712,7 @@ three TCP points per side. Then run AssemblyTool mode twice, once per side.
      (`rhino_bar_registry.COLOR_FAILED`, `230, 115, 150`). The bars that need recalculation are
      painted amber. On a bar with several flags the order is pink, then amber, then red on top
      (`ik_check.flag_colours`). Every painted bar is selected.
-  7. **Base tolerance** (only when asked: right after CheckIK it asks **Skip** (Enter) / **Measure**):
+  7. **Base tolerance** (always, a few seconds per bar; Esc skips the bars left):
      for every bar whose saved IK passed 1-6, how far Cindy's base may miss its saved spot before
      the saved approach, assembled and retreat keyframes (the bar held) come within
      `config.BASE_NUDGE_CLEARANCE_M` (1 mm, as ResolveCollision) of something or leave their IK

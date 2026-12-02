@@ -82,7 +82,7 @@ class Run:
         self._started = time.perf_counter()
         self.data = {"time": datetime.datetime.now().isoformat(timespec="seconds"), "command": command.split(":")[0],
                      "bar": str(bar).split("/")[-1], "settings": settings, "result": "failed", "seconds": None,
-                     "bases": [], "solved": None, "post_optimise": None}
+                     "bases": [], "solved": None, "post_optimise": None, "margin": None}
 
     @_quiet
     def base(self, label: str, frame_mm) -> None:
@@ -119,6 +119,12 @@ class Run:
             self.data["post_optimise"].update(
                 moved_mm=round(float(np.linalg.norm(frame[:3, 3] - start[:3, 3])), 1),
                 turned_deg=round(float(np.degrees(np.arctan2(local[1, 0], local[0, 0]))), 2))
+
+    @_quiet
+    def margin(self, tolerance, why: str, seconds: float) -> None:
+        """The certified margin of the base handed back (`ik_check.chain_tolerance`)."""
+        self.data["margin"] = {"sigma": round(float(tolerance.k), 2), "fails_first": why or None,
+                               "bases_checked": int(tolerance.checks), "seconds": round(float(seconds), 1)}
 
     @_quiet
     def write(self) -> None:

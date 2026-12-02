@@ -48,9 +48,8 @@ One button, three jobs, asked first (Enter = CheckIK):
 The amber, red and pink stay until the next CheckIK (which puts back what it
 painted over), RSUpdatePreview or RSClearColorPreview.
 
-CheckIK then asks whether to measure each base's **tolerance** too (Enter = Skip;
-it re-solves each sound bar's chain at about 40 to 80 moved bases, seconds per
-bar): how far Cindy's base may miss its saved spot -- moved forward or sideways,
+CheckIK also measures each sound bar's base **tolerance** (a few seconds per bar;
+Esc skips the bars left): how far Cindy's base may miss its saved spot -- moved forward or sideways,
 or turned -- before the saved approach / assembled / retreat keyframes, the bar
 held, come within ``config.BASE_NUDGE_CLEARANCE_M`` of something or leave their
 IK branch (``core.ik_check.base_tolerance_of``). Keyframes only: the straight
@@ -67,6 +66,7 @@ import os
 import sys
 import time
 
+import Rhino
 import rhinoscriptsyntax as rs
 import scriptcontext as sc
 
@@ -126,10 +126,13 @@ def _ask_mode():
 # ---------------------------------------------------------------------------
 
 
-def _ask_tolerance() -> bool:
-    """Whether CheckIK also measures each base's tolerance to the drive's error (slow)."""
-    return ask_option("Also measure each base's tolerance to the drive's error (seconds per bar)?",
-                      ("Skip", "Measure"), default="Skip") == "Measure"
+def _escape_pressed() -> bool:
+    """True once the user pressed Esc since the last call (as `rs_ik_keyframe.escape_pressed`, too heavy to import)."""
+    try:
+        Rhino.RhinoApp.Wait()  # let Rhino see the key press; a running script does not pump messages
+        return bool(sc.escape_test(False, True))
+    except Exception:  # noqa: BLE001 -- where the key cannot be read, the run cannot be stopped
+        return False
 
 
 def _print_tolerances(reports) -> None:
@@ -236,7 +239,7 @@ def _offer_clean(stale, bar_map) -> None:
     clear_cmd.clear_ik(all_bars=False, bar_ids=bar_ids)
 
 
-def _check_ik(tolerance: bool = False) -> None:
+def _check_ik() -> None:
     repair_on_entry(float(config.BAR_RADIUS), CMD)
     # Same entry pass as the IK and export commands: a bar without a ground gets one, so the process can be read.
     walkable.ensure_ground_and_base(CMD)
@@ -261,8 +264,8 @@ def _check_ik(tolerance: bool = False) -> None:
     bar_map = registry.get_bar_seq_map()
     real_bars = registry.get_real_bar_seq_map(bar_map)
     reports = ik_check.check_all(result.process, sc.sticky, real_bars, progress=print)
-    if tolerance:
-        ik_check.check_tolerances(result.process, sc.sticky, reports, real_bars, progress=print)
+    _escape_pressed()  # forget an Esc from before
+    ik_check.check_tolerances(result.process, sc.sticky, reports, real_bars, progress=print, stop=_escape_pressed)
     stale = [report for report in reports if report.stale]
     unsolved = [report for report in reports if report.unsolved]
     tight = [report for report in reports if report.tight]
@@ -292,7 +295,7 @@ def main() -> None:
     if mode is None:
         return
     if mode == "check":
-        _check_ik(tolerance=_ask_tolerance())
+        _check_ik()
         return
     clear_cmd.clear_ik(all_bars=(mode == "all"))
 

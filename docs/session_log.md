@@ -91,6 +91,7 @@ the session log: 2-4 kB for a bar, more when many bases were tried. Nothing is p
 | `bases[].chain_count`, `best_chains` | Where the IK branches were ranked: how many chains, and the three clearest, each with `clearance_mm` (negative = overlap), the `pair` and `pose` that limit it, and the joints at assembled. |
 | `solved` | The base and the joints (approach, assembled, retreat) handed back. |
 | `post_optimise` | PostOptimize: `before` and `after`, each with the nearest of `all_pairs` and the nearest pair of Cindy's `body`, then `moved_mm` and `turned_deg`. `null` when it was off, or gave up and kept the solved chain. |
+| `margin` | The certified margin of that base: `sigma` (capped at 3), what `fails_first` just outside it (`null`: nothing up to 3 sigma), `bases_checked` and `seconds`. `null` with collisions off or when it could not be measured. |
 
 Joints are in degrees, shoulder pan to wrist 3. A `null` pair means nothing was nearer than the `clearance_mm` given, the
 distance up to which pairs are listed. What is changed afterwards by hand (Optimize or ResolveCollision in the preview, a

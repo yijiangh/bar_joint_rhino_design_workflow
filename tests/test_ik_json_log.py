@@ -37,6 +37,7 @@ def _solve(module, on):
     run.post({"all_pairs": None}, {"all_pairs": None})
     run.solved({role: SimpleNamespace(robot_configuration=_configuration()) for role in ("M1", "M2", "M3")},
                turned, np.eye(4))
+    run.margin(SimpleNamespace(k=1.3125, checks=76), "retreat (M3): a x b (0.3 mm)", 4.04)
     run.write()
 
 
@@ -62,6 +63,8 @@ def test_one_line_per_bar(log):
     assert (best["clearance_mm"], best["pair"], best["pose"]) == (-4.2, ["a", "b"], "retreat")
     assert best["assembled_joints_deg"]["right"][1] == pytest.approx(np.degrees(0.1), abs=0.01)
     assert data["post_optimise"]["turned_deg"] == 90.0
+    assert data["margin"] == {"sigma": 1.31, "fails_first": "retreat (M3): a x b (0.3 mm)", "bases_checked": 76,
+                              "seconds": 4.0}
     assert data["post_optimise"]["moved_mm"] == pytest.approx(np.hypot(130.0, 40.0), abs=0.1)
 
 

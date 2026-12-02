@@ -286,6 +286,10 @@ IK_BRANCH_MIN_GAIN_M = 0.0005
 #: ranked solve's chain keeps already), then Cindy's body to BASE_NUDGE_BODY_ROOM_M -- moving the base within
 #: BASE_NUDGE_MAX_MM / BASE_NUDGE_MAX_DEG.
 IK_POST_OPTIMIZE = False
+#: Write one JSON line per bar RSIKKeyframe / RSIKKeyframeAll solves (`core.ik_json_log`): the bases tried, the clearest
+#: IK branches at each, the chain that solved and what the post-optimise changed. Next to the session log, as
+#: `logs/rs_session_..._ik.jsonl`; nothing is printed. Read at the start of each command.
+IK_JSON_LOG = True
 #: RSIKMaintenance > CheckIK > Tolerance (`core.base_tolerance`): how far Cindy's base may miss its saved spot before
 #: the saved IK chain (approach, assembled, retreat, the bar held) collides or leaves its branch. One sigma of the
 #: drive's error: forward mm, sideways mm, turn degrees (lab drives, 26 Nov 2026: median 4 mm / 1.0 deg, 90th

@@ -77,3 +77,28 @@ indented steps ran inside the step above and are already counted in it, so only 
 
 - ! Never reload `session_log` (`RSResetPy` leaves it alone): it holds the open file and the running command.
 - A command that runs another command's `main` is one block, the outer one.
+
+## Optional: the IK solves as JSON
+
+On by default; `IK_JSON_LOG = False` in `scripts/core/config.py` switches it off (read at the start of each command, no Rhino
+restart). RSIKKeyframe and RSIKKeyframeAll add one line per bar to `logs/rs_session_<date>_<time>_ik.jsonl`, next to
+the session log: 2-4 kB for a bar, more when many bases were tried. Nothing is printed. `RS_LOG=0` switches it off too.
+
+| Field | Meaning |
+| --- | --- |
+| `time`, `command`, `bar`, `settings`, `result`, `seconds` | When the solve began, which command and bar, the options, `solved` or `failed`, how long. |
+| `bases` | Every base tried, in order: `label` (`seed`, `optimised 3`), position in mm, `heading_deg` (Cindy's forward direction from world +X, seen from above), `result` and, when out of reach, `detail`. |
+| `bases[].chain_count`, `best_chains` | Where the IK branches were ranked: how many chains, and the three clearest, each with `clearance_mm` (negative = overlap), the `pair` and `pose` that limit it, and the joints at assembled. |
+| `solved` | The base and the joints (approach, assembled, retreat) handed back. |
+| `post_optimise` | PostOptimize: `before` and `after`, each with the nearest of `all_pairs` and the nearest pair of Cindy's `body`, then `moved_mm` and `turned_deg`. `null` when it was off, or gave up and kept the solved chain. |
+
+Joints are in degrees, shoulder pan to wrist 3. A `null` pair means nothing was nearer than the `clearance_mm` given, the
+distance up to which pairs are listed. What is changed afterwards by hand (Optimize or ResolveCollision in the preview, a
+refused preview) is not in it. With PostOptimize on and a base that moved, the log costs about 1.5 s for that bar.
+
+```python
+import json
+runs = [json.loads(line) for line in open("logs/rs_session_..._ik.jsonl", encoding="utf-8")]
+for run in runs:
+    print(run["bar"], run["result"], run["seconds"], [base["result"] for base in run["bases"]])
+```

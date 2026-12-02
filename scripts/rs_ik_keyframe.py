@@ -72,6 +72,7 @@ import scriptcontext as sc
 from core import base_guide_geom as _base_guide_geom_module
 from core import base_guide_viz as _base_guide_viz_module
 from core import base_nudge as _base_nudge_module
+from core import ik_json_log as _ik_json_log_module
 from core import base_region_viz as _base_region_viz_module
 from core import base_search as _base_search_module
 from core import base_search_viz as _base_search_viz_module
@@ -198,6 +199,8 @@ def _reload_runtime_modules():
     # ResolveCollision's base nudge (after base_search and process_planning, which it uses).
     global base_nudge
     base_nudge = importlib.reload(_base_nudge_module)
+    global ik_json_log
+    ik_json_log = importlib.reload(_ik_json_log_module)
 
 
 _reload_runtime_modules()
@@ -1662,6 +1665,11 @@ def warn_slow_ik_backend(command):
             "Setup: README, section 'Analytical IK solver (ssik)'.", 48, command)
 
 
+#: `_solve_chain_ranked`'s reasons in words, for the JSON log.
+_WHY_WORDS = {"tight": "wrist 1 too close to its tool", "close": "too little clearance", "collides": "overlaps",
+              "reach": "no chain", "fixed": "a tool at its target overlaps something"}
+
+
 @session_log.timed()
 def _solve_chain_with_sampling(planner, movements, seed_base_frame_mm,
                                brep_id, heading_mm, collisions,
@@ -1748,6 +1756,10 @@ def _solve_chain_with_sampling(planner, movements, seed_base_frame_mm,
         found = chain_cache.get(np.asarray(frame, dtype=float).tobytes())
         return found[0][0].lowest(shared.parts.band) if found and found[0] and shared.parts is not None else None
 
+    # * The optional JSON log (config.IK_JSON_LOG): one line for this bar, written in the `finally` below.
+    run = ik_json_log.Run(getattr(config, "IK_JSON_LOG", False), command, bar, base_search=base_search,
+                          post_optimize=bool(post_optimize), collisions=check_collision, ranked=ranked)
+
     ordered = [("M1", movements["M1"]), ("M2", movements["M2"]), ("M3", movements["M3"])]
     reach, flange_targets = _reach_inputs(urdf, ordered)
 
@@ -1809,6 +1821,7 @@ def _solve_chain_with_sampling(planner, movements, seed_base_frame_mm,
             total = idx + 1
             if tried_out is not None:
                 tried_out.append((label, np.array(base_frame, dtype=float)))
+            run.base(label, base_frame)
             origin = base_frame[:3, 3]
             print(
                 f"RSIKKeyframe: trying base frame ({label}) "
@@ -1819,6 +1832,7 @@ def _solve_chain_with_sampling(planner, movements, seed_base_frame_mm,
             too_far = reach_check.out_of_reach(base_frame, reach, flange_targets) if reach else []
             if too_far:
                 print(f"RSIKKeyframe: [x] base frame ({label}) skipped, out of reach: {'; '.join(too_far)}.")
+                run.outcome("out of reach", "; ".join(too_far))
                 if viz is not None and idx > 0:
                     sample_origin_doc, sample_x_doc, _z = _frame_mm_to_doc_marker(base_frame)
                     viz.add_tried(sample_origin_doc, sample_x_doc, success=False)
@@ -1836,18 +1850,22 @@ def _solve_chain_with_sampling(planner, movements, seed_base_frame_mm,
                 print(f"{command}: [x] base frame ({label}) skipped: with the arms at home the robot would hit "
                       "something there.")
                 homeless += 1
+                run.outcome("arms at home hit something")
                 if viz is not None and idx > 0:
                     sample_origin_doc, sample_x_doc, _z = _frame_mm_to_doc_marker(base_frame)
                     viz.add_tried(sample_origin_doc, sample_x_doc, success=False)
                 continue
             solved, chain, too_close = None, None, False
             if ranked:
+                tried_key = np.asarray(base_frame, dtype=float).tobytes()  # ? the solve may hand back a moved base
                 try:
                     with session_log.step("solve chain ranked", label):
                         solved, chain, base_frame, why = _solve_chain_ranked(
                             planner, movements, base_frame, process=process, bar=bar, robot_id=robot_id, scene=scene,
                             brep_id=brep_id, command=command, shared=shared, cache=chain_cache)
                     too_close = why == "tight"
+                    run.outcome("solved" if solved is not None else _WHY_WORDS.get(why, why),
+                                chains=chain_cache.get(tried_key, ([],))[0], band=shared.parts.band)
                 except Exception as exc:  # noqa: BLE001 -- this base fails; the search goes on
                     session_log.caught(exc)
                     print(f"{command}: [x] the chain solve at base frame ({label}) failed ({type(exc).__name__}: "
@@ -1868,6 +1886,7 @@ def _solve_chain_with_sampling(planner, movements, seed_base_frame_mm,
                 if solved is not None and check_collision:
                     tight = _own_tool_check(command, scene, robot_id, solved)
                     too_close = tight is None or bool(tight)
+                run.outcome(_WHY_WORDS["tight"] if too_close else "solved" if solved is not None else "no chain")
             if viz is not None and idx > 0:
                 sample_origin_doc, sample_x_doc, _z = _frame_mm_to_doc_marker(base_frame)
                 viz.add_tried(sample_origin_doc, sample_x_doc, success=solved is not None and not too_close)
@@ -1880,18 +1899,21 @@ def _solve_chain_with_sampling(planner, movements, seed_base_frame_mm,
                 print(
                     f"RSIKKeyframe: [OK] M1->M2->M3 IK chain solved on attempt {idx + 1} ({label})."
                 )
+                solved_at = base_frame  # before the post-optimise
                 if post_optimize and process is not None and check_collision and config.IK_BACKEND == "ssik":
                     try:
                         solved, base_frame = _post_optimize(
                             planner, movements, solved, base_frame, process=process, bar=bar, robot_id=robot_id,
-                            scene=scene, brep_id=brep_id, chain=chain, command=command)
+                            scene=scene, brep_id=brep_id, chain=chain, command=command, run=run)
                     except Exception as exc:  # noqa: BLE001 -- never lose a solved chain to the post-optimise
                         session_log.caught(exc)
                         print(f"{command}: post-optimise failed ({type(exc).__name__}: {exc}); keeping the solved "
                               "chain.")
+                run.solved(solved, base_frame, solved_at)
                 return solved, base_frame
             print(f"RSIKKeyframe: [x] chain IK failed on attempt {idx + 1} ({label}).")
     finally:
+        run.write()
         if prev_redraw is not None:
             rs.EnableRedraw(prev_redraw)
     if tight_out is not None:
@@ -2993,7 +3015,7 @@ def _solve_chain_ranked(planner, movements, base_mm, *, process, bar, robot_id, 
 
 
 def _post_optimize(planner, movements, solved, base_mm, *, process, bar, robot_id, scene, brep_id, chain=None,
-                   command="RSIKKeyframe"):
+                   command="RSIKKeyframe", run=None):
     """Move the base of a solved chain as ResolveCollision does: the PostOptimize toggle, and Optimize in the preview.
 
     1. The chain: `chain` when the ranked solve (`_solve_chain_ranked`) found it, already the one with the most
@@ -3008,6 +3030,9 @@ def _post_optimize(planner, movements, solved, base_mm, *, process, bar, robot_i
        core's distance check, then the wrist 1 check (`_own_tool_check`) and compas_fab's full collision check
        (`base_nudge.full_check`). No second chain solve. The same chain at an unmoved base is the solved one, kept
        as it is.
+
+    `run` (`ik_json_log.Run`, optional) gets the clearance before and after. Where the base moved, that costs one more
+    evaluation (about 1.5 s), at the base it moved from and only with the JSON log on.
 
     Returns:
         tuple: (solved states, base frame (4, 4) mm): the better chain and its base, or the ones given.
@@ -3058,12 +3083,20 @@ def _post_optimize(planner, movements, solved, base_mm, *, process, bar, robot_i
             print(f"{command}: post-optimise: that branch does not hold once followed; keeping the solved chain.")
             return solved, base_mm
 
+    def gaps_of(found):
+        """A trial's nearest pair, and the nearest one of Cindy's body against the world, for the JSON log."""
+        body = {key: value for key, value in found.distances.items() if parts.body_world(key[1], key[2])}
+        return {"all_pairs": ik_json_log.gap_entry(found.distances, probe.band),
+                "body": ik_json_log.gap_entry(body, probe.band)}
+
     frame = probe.frame(u)
     moved = float(np.linalg.norm(frame[:3, 3] - base_mm[:3, 3])) > 0.5 or abs(_turn_deg(base_mm, frame)) > 0.05
     if chain is mine and not moved:
         # ? Same branch, same base: the solved chain is the answer as it is.
         print(f"{command}: post-optimise: the base stays where the chain solved: every pair keeps "
               f"{1000.0 * need:.1f} mm and the body has its room already.")
+        if run is not None and run.on:
+            run.post(gaps_of(trial), gaps_of(trial))
         return solved, base_mm
     gaps = _own_tool_check(command, scene, robot_id, trial.data.states)
     if gaps is None or gaps:
@@ -3079,6 +3112,13 @@ def _post_optimize(planner, movements, solved, base_mm, *, process, bar, robot_i
               "the chain solved.")
     else:
         print(f"{command}: post-optimise: the base stays; the chain is on the branch with more clearance.")
+    if run is not None and run.on:
+        try:
+            states = trial.data.states  # ? taken first: the probe below is evaluated again
+            run.post(gaps_of(probe(np.zeros(3))), gaps_of(trial))
+            return states, frame
+        except Exception as exc:  # noqa: BLE001 -- the log never costs the result
+            session_log.caught(exc, "the IK JSON log")
     return trial.data.states, frame
 
 

@@ -854,7 +854,9 @@ def _summary(bars, placed, solved_ids, failed_ids, already_ids, skipped, solved_
 def main():
     global base_frame_viz, base_guide_viz, rhino_tool_place
 
-    ikf._reload_runtime_modules()
+    # ! The whole module, not only what it uses: Rhino keeps an imported module for the session, so an edit to
+    #   RSIKKeyframe's solve would reach that command but not this one. Reloading it runs `_reload_runtime_modules` too.
+    importlib.reload(ikf)
     # Pick up the extended default_base_frame_for_bar(center_mm=, standoff_mm=) /
     # derive_seed_base signatures without a Rhino restart (numpy half first).
     importlib.reload(_wg_np_module)

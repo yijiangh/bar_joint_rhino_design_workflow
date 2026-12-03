@@ -394,25 +394,23 @@ def chain_state(movements: Mapping[str, object], chain: Chain, role: str, frame_
 
 @dataclass
 class ChainTable:
-    """The chains at a base, per candidate of one role (`chain_table`); the ranked solve and InspectCandidates
-    ask for "M1": one chain per approach pair.
+    """The chains at a base (`chain_table`).
 
     Attributes:
-        chains: Per candidate of the failing movement, in its order, the best chain through it, or None when no
-            approach branch leads to it.
+        chains: One per approach pair that carries through assembled and retreat, in no particular order.
         fixed: (role, part, part) -> metres, the overlaps the base cannot change (below 0), e.g. a tool at its
             target in a bar.
     """
 
-    chains: List[Optional[Chain]]
+    chains: List[Chain]
     fixed: Dict[Tuple[str, str, str], float]
 
 
-def branch_pairs(planner, movement, base_mm, groups: Tuple[str, str]) -> dict:
+def branch_pairs(planner, movement, base_mm, groups: Tuple[str, str]) -> List[Dict[str, float]]:
     """Every ssik branch pair of one keyframe movement at a base, as joint values, without any collision check.
 
-    A candidate is the core's joints, ``{"joints": {name: value}}`` for both arms' 12 joints: a pair differs from the
-    movement's state only in those, and `chain_table` places them into the core's scene to measure them. No compas
+    A pair is the core's joints, {name: value} for both arms' 12 joints: it differs from the movement's state only in
+    those, and `chain_table` places them into the core's scene to measure them. No compas
     state per pair: one is a deep copy of the whole scene (175 bodies, about 76 ms), and 64 pairs per pose made the
     copies about 90% of a chain ranking.
 
@@ -423,8 +421,7 @@ def branch_pairs(planner, movement, base_mm, groups: Tuple[str, str]) -> dict:
         groups: The (left, right) planning groups.
 
     Returns:
-        dict: {"branch_counts": {"left": n, "right": m}, "candidates": [{"joints": {...}}, ...]}, every left branch
-        with every right one.
+        list: {joint name: radians}, every left branch with every right one.
     """
     from husky_assembly_tamp.keyframe import config as tamp_config  # noqa: PLC0415
     from husky_assembly_tamp.keyframe import dual_arm_ik, ssik_client  # noqa: PLC0415
@@ -442,26 +439,15 @@ def branch_pairs(planner, movement, base_mm, groups: Tuple[str, str]) -> dict:
         names = list(planner.client.robot_cell.zero_configuration(group).joint_names)
         joints[side] = [dict(zip(names, (float(v) for v in values)))
                         for values in ssik_client.solve(side, target, max_solutions=8)]
-    candidates = [{"joints": {**left, **right}} for left in joints["left"] for right in joints["right"]]
-    return {"branch_counts": {side: len(found) for side, found in joints.items()}, "candidates": candidates}
-
-
-def _candidate_joints(candidate) -> Dict[str, float]:
-    """A candidate's joints: `branch_pairs`' own, or read once from a tamp candidate's compas state."""
-    if "joints" in candidate:
-        return candidate["joints"]
-    configuration = candidate["state"].robot_configuration
-    return dict(zip(configuration.joint_names, (float(v) for v in configuration.joint_values)))
+    return [{**left, **right} for left in joints["left"] for right in joints["right"]]
 
 
 def chain_table(planner, store: dict, robot_id: str, movements: Mapping[str, object], scenes: Mapping[str, object],
-                seed_mm, failing: str, enumerated: Mapping[str, dict], depends, band: float,
-                groups: Tuple[str, str], log=print) -> ChainTable:
-    """Every chain at the seed base, one per approach pair, grouped by the failing movement's pair: the best of each.
+                seed_mm, depends, band: float, groups: Tuple[str, str], log=print) -> ChainTable:
+    """Every chain at the seed base, one per approach pair.
 
     A chain goes forward as tamp's chain solver goes: each arm's next branch is the one nearest its last
-    (`dual_arm_ik._nearest_cfg`, imported so the rule stays tamp's). The chains through a candidate of the failing
-    movement are those that reach its pair there; the best is the one with the largest smallest distance.
+    (`dual_arm_ik._nearest_cfg`, imported so the rule stays tamp's).
 
     Args:
         planner: The lent planner.
@@ -470,9 +456,6 @@ def chain_table(planner, store: dict, robot_id: str, movements: Mapping[str, obj
         movements: Role -> keyframe movement (`process_planning.keyframe_movements`).
         scenes: Role -> the movement's core scene (`process.scene_at`).
         seed_mm: The seed base frame (4, 4), mm.
-        failing: The failing movement's role, e.g. "M2".
-        enumerated: Role -> `enumerate_ssik_candidate_pairs` result at the seed, for the roles already enumerated;
-            the others are enumerated here.
         depends: `BaseGroups.depends`.
         band: Distances are listed up to this, metres.
         groups: The (left, right) planning groups.
@@ -493,19 +476,13 @@ def chain_table(planner, store: dict, robot_id: str, movements: Mapping[str, obj
     #   `chain_state`): each movement's configuration with the chain's joints (the core's `filled`).
     default = rcell.default_cell_state().robot_configuration
     templates = {role: movements[role].start_state.robot_configuration or default for role in ROLES}
-    results = dict(enumerated)
-    for role in ROLES:
-        if role not in results:
-            results[role] = branch_pairs(planner, movements[role], seed_mm, groups)
-    # * Per role and arm, the distinct branches; per role, the candidate state of each (left, right) pair, and
-    #   each candidate's pair, in the candidates' order.
+    # * Per role and arm, the distinct branches; per role, the joints of each (left, right) pair of them.
     group_names = {side: list(rcell.get_configurable_joint_names(group)) for side, group in sides}
-    branches, pairs, indices = {}, {}, {}
+    branches, pairs = {}, {}
     for role in ROLES:
         branches[role] = {"left": [], "right": []}
-        pairs[role], indices[role] = {}, []
-        for candidate in results[role]["candidates"]:
-            joints = _candidate_joints(candidate)
+        pairs[role] = {}
+        for joints in branch_pairs(planner, movements[role], seed_mm, groups):
             index = []
             for side, _group in sides:
                 values = tuple(round(joints[name], 9) for name in group_names[side])
@@ -514,7 +491,6 @@ def chain_table(planner, store: dict, robot_id: str, movements: Mapping[str, obj
                     found.append(values)
                 index.append(found.index(values))
             pairs[role][tuple(index)] = joints
-            indices[role].append(tuple(index))
 
     def forward(role_from: str, role_to: str, side: str, i: int) -> Optional[int]:
         """The branch of `role_to` nearest branch `i` of `role_from`; None where the arm has none at `role_to`."""
@@ -556,19 +532,9 @@ def chain_table(planner, store: dict, robot_id: str, movements: Mapping[str, obj
                 elif distance < 0.0:
                     fixed[(role, a, b)] = float(distance)
             measured[(role, pair)] = found
-    # * The failing movement's candidates, each with the best chain through it.
-    out = []
-    for index in indices[failing]:
-        best = None
-        for path in chains.values():
-            if path[failing] != index:
-                continue
-            chain = Chain({role: filled(templates[role], pairs[role][path[role]]) for role in ROLES},
-                          {key: value for role in ROLES for key, value in measured[(role, path[role])].items()})
-            if best is None or chain.lowest(band) > best.lowest(band):
-                best = chain
-        out.append(best)
-    return ChainTable(out, fixed)
+    return ChainTable([Chain({role: filled(templates[role], pairs[role][path[role]]) for role in ROLES},
+                             {key: value for role in ROLES for key, value in measured[(role, path[role])].items()})
+                       for path in chains.values()], fixed)
 
 
 # --- --- --- --- --- FOLLOWING THE CHAIN AS THE BASE MOVES --- --- --- --- ---

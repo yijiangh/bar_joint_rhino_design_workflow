@@ -1567,6 +1567,21 @@ def _snap_to_brep(brep, origin_mm):
     return _point_to_mm(close_pt), np.array([normal.X, normal.Y, normal.Z], dtype=float)
 
 
+def _ground_soups(brep_id):
+    """One WalkableGround as triangle soups (mm): its real outline and holes, as the base search and CheckIK see it."""
+    return [rhino_walkable_ground._walkable_np._mesh_to_soup(rhino_walkable_ground.brep_to_compas_mesh(brep_id))]
+
+
+def _ground_snap(brep_id):
+    """point (mm) -> (closest point of a WalkableGround, its normal, up), for bases that a search or a nudge places.
+
+    ! Not `_snap_to_brep`: `BrepFace.ClosestPoint` works on the untrimmed surface, so a point in a hole or beside an
+    L-shaped ground would count as on it.
+    """
+    soups = _ground_soups(brep_id)
+    return lambda point_mm: rhino_walkable_ground._walkable_np.closest_point_on_meshes(soups, point_mm)
+
+
 def _reach_inputs(urdf, ordered):
     """What `reach_check.out_of_reach` needs for a chain: each arm's reach and the flange targets, or ({}, {}).
 
@@ -1621,27 +1636,17 @@ def _optimised_bases(planner, movements, brep_id, urdf, seed_base_frame_mm, *,
                       for side, frame in (movements[role].target_ee_frames or {}).items()}
                for role in ("M1", "M2", "M3")}
     limits = base_region.constraints(cache[key], targets)
-    walkable = rhino_walkable_ground._walkable_np
     if soups is None:
-        soups = [walkable._mesh_to_soup(rhino_walkable_ground.brep_to_compas_mesh(brep_id))]
-    near_m = float(config.IK_BASE_SEARCH_CLEARANCE_MM) / 1000.0
+        soups = _ground_soups(brep_id)
+    settings = base_search.search_settings()
     trace = base_search.Trace()
     base_search_viz.show(trace)  # DEBUG view (config.DEBUG_BASE_SEARCH_TRACE); switched off when the command ends
-    check = base_search.HomeCheck(planner, movements, near_m)
+    check = base_search.HomeCheck(planner, movements, settings["near_m"])
     return base_search.proposals(
         soups, limits, check,
-        lambda point_mm: walkable.closest_point_on_meshes(soups, point_mm),
-        step_mm=float(config.IK_BASE_SEARCH_STEP_MM), yaw_steps=int(config.IK_BASE_SEARCH_YAW_STEPS),
-        prefer=float(config.IK_BASE_SEARCH_PREFERRED_EXTENSION), near_m=near_m,
-        weight=float(config.IK_BASE_SEARCH_CLEARANCE_WEIGHT), spacing_mm=float(config.IK_BASE_SEARCH_SPACING_MM),
-        close_mm=float(config.IK_BASE_SEARCH_CLOSE_MM),
-        max_checks=int(config.IK_BASE_SEARCH_MAX_CHECKS), refine_evals=int(config.IK_BASE_SEARCH_REFINE_EVALS),
-        seed_frame_mm=seed_base_frame_mm, radius_mm=float(config.IK_BASE_SAMPLE_RADIUS),
-        facing_range=float(np.radians(config.IK_BASE_SEARCH_FACING_DEG)),
-        headings_per_cell=int(getattr(config, "IK_BASE_SEARCH_HEADINGS_PER_CELL", 1)), free=check.free,
-        drive_mm=float(getattr(config, "IK_BASE_SEARCH_DRIVE_MM", 0.0)),
-        log=lambda line: print(f"{command}: {line}"), trace=trace,
-    )
+        lambda point_mm: rhino_walkable_ground._walkable_np.closest_point_on_meshes(soups, point_mm),
+        seed_frame_mm=seed_base_frame_mm, free=check.free, log=lambda line: print(f"{command}: {line}"), trace=trace,
+        **settings)
 
 
 _SLOW_IK_WARNED_KEY = "bar_joint:slow_ik_warned"
@@ -1692,10 +1697,10 @@ def _certify(planner, movements, solved, base_mm, *, parts, robot_id, command="R
     return float(result.k)
 
 
-def _margin_note(sigmas) -> str:
-    """A margin for a preview prompt, e.g. "; margin 0.3 sigma, under 2"; "" when there is none."""
+def _margin_note(sigmas, collisions=True) -> str:
+    """A margin for a preview prompt, e.g. "; margin 0.3 sigma, under 2"; "" with collisions off, where none is measured."""
     if sigmas is None:
-        return ""
+        return "; margin NOT MEASURED (see the command history)" if collisions else ""
     warn = float(config.BASE_TOLERANCE_WARN_SIGMA)
     return (f"; margin {'at least ' if sigmas >= base_tolerance.K_MAX else ''}{sigmas:.1f} sigma"
             + (f", under {warn:.0f}" if sigmas < warn else ""))
@@ -1703,15 +1708,127 @@ def _margin_note(sigmas) -> str:
 
 #: `_solve_chain_ranked`'s reasons in words, for the JSON log.
 _WHY_WORDS = {"tight": "wrist 1 too close to its tool", "close": "too little clearance", "collides": "overlaps",
-              "reach": "no chain", "fixed": "a tool at its target overlaps something"}
+              "reach": "no chain", "fixed": "a tool at its target overlaps something",
+              "refused": "the last checks refused every clear chain"}
+
+
+def _fixed_words(fixed) -> str:
+    """`ChainTable.fixed` as text: "tools/cindy/AT3L <-> bars/B9"."""
+    return ", ".join(sorted({f"{_short(a)} <-> {_short(b)}" for _role, a, b in fixed}))
+
+
+def _base_attempts(planner, movements, seed_mm, *, base_search, brep_id, heading_mm, urdf, soups, command):
+    """(label, base frame) in the order to try, per the BaseSearch answer (`_solve_chain_with_sampling`)."""
+    optimise = base_search == "optimise" and urdf is not None
+    if not optimise:
+        yield "seed", seed_mm
+    if base_search not in ("sample", "optimise"):
+        return
+    ground_id = brep_id
+    if ground_id is None and (soups is None or base_search == "sample"):
+        # A reused (or batch-placed) base comes without its ground: the WalkableGround it stands on.
+        ground_id = _resolve_sampling_brep_for_base(seed_mm, None)
+        if ground_id is None and soups is None:
+            print(f"{command}: no WalkableGround under the base; trying the seed base frame only.")
+            if optimise:
+                yield "seed", seed_mm
+            return
+    if optimise:
+        # Built lazily: each proposal costs planner collision checks, and the first often solves.
+        try:
+            found = _optimised_bases(planner, movements, ground_id, urdf, seed_mm, soups=soups, command=command)
+            for number in range(1, int(config.IK_BASE_SEARCH_MAX_PROPOSALS) + 1):
+                with session_log.step("base_search proposal", str(number)):
+                    frame = next(found, None)
+                if frame is None:
+                    break
+                yield f"optimised {number}", frame
+            return
+        except Exception as exc:  # noqa: BLE001 -- fall back to the random samples below
+            session_log.caught(exc)
+            print(f"{command}: optimised base search failed ({type(exc).__name__}: {exc}); "
+                  "trying the seed and bases at random instead.")
+            yield "seed", seed_mm
+    if ground_id is None:
+        print(f"{command}: random base samples need a WalkableGround brep; trying the seed base frame only.")
+        return
+    snap = _ground_snap(ground_id)
+    facing_mm = heading_mm if heading_mm is not None else _heading_mm_from_base_frame(seed_mm)
+    count = int(config.IK_BASE_SAMPLE_MAX_ITER)
+    for number, offset in enumerate(_sample_base_offsets(count, config.IK_BASE_SAMPLE_RADIUS), start=1):
+        origin, normal = snap(seed_mm[:3, 3] + offset)
+        if origin is None:
+            continue
+        try:
+            yield f"sample {number}/{count}", _frame_from_origin_normal_heading(origin, normal, facing_mm)
+        except RuntimeError:
+            continue
+
+
+def _why_not_here(base_mm, *, reach, flange_targets, parts, command, keep):
+    """Why the arms are not tried at a base: (outcome, detail), or None to try them.
+
+    Args:
+        reach, flange_targets: `_reach_inputs`.
+        parts: `_nudge_parts` (the home check and the way out), or None with collisions off: neither is asked.
+        keep: The user's own base (``"single"``): a missing way out is only a warning.
+    """
+    too_far = reach_check.out_of_reach(base_mm, reach, flange_targets) if reach else []
+    if too_far:
+        return "out of reach", "; ".join(too_far)
+    if parts is None:
+        return None
+    # * The arms at home, where the way home ends: the monitor's pose and world (`process_planning.home_check`).
+    try:
+        if parts.home(base_mm) is None:
+            return "arms at home hit something", ""
+    except Exception as exc:  # noqa: BLE001 -- this base fails; the search goes on
+        session_log.caught(exc)
+        return "arms at home could not be checked", f"{type(exc).__name__}: {exc}"
+    # * A straight way out, backward or forward: she drives in and out by it.
+    if parts.way_out(base_mm):
+        return None
+    way = f"she hits something within {float(config.IK_BASE_SEARCH_DRIVE_MM):.0f} mm both backward and forward"
+    if not keep:
+        return "no straight way out", way
+    print(f"{command}: WARNING: no straight way out of your base: {way}.")
+    return None
+
+
+def _say_no_base_works(command, report, skipped):
+    """The search's last lines when no base works: what it tried and what to do.
+
+    Args:
+        report: As `_solve_chain_with_sampling` returns it.
+        skipped (list): the outcome of each base the arms were not tried at (`_why_not_here`).
+    """
+    total = len(report.tried)
+    if report.tight:
+        print(f"{command}: [X] at {len(report.tight)} base(s) ({', '.join(report.tight)}) the chain solved, but wrist 1 "
+              f"came within {1000.0 * float(config.OWN_TOOL_MIN_GAP_M):.1f} mm of its tool. RSIKKeyframe's "
+              "InspectCandidates > ResolveCollision moves the base until wrist 1 keeps the gap.")
+    if report.stopped:
+        print(f"{command}: [X] stopped by Esc after {total} base(s); none works so far.")
+    elif report.fixed:
+        print(f"{command}: [X] {report.fixed} overlap with the tools at their targets, at every base: move the tool on the "
+              "bar, or what it hits.")
+    elif not total:
+        print(f"{command}: [X] no base to try the arms at: every one near the picked base collides with the arms at home, "
+              "is out of reach or has no straight way out. Pick another base.")
+    elif skipped.count("out of reach") == total:
+        print(f"{command}: [X] all {total} base frame(s) are out of the arms' reach: pick a base closer to the bar (inside "
+              "the reach spheres).")
+    else:
+        print(f"{command}: [X] chain IK failed for all {total} attempt(s)"
+              + "".join(f" ({skipped.count(outcome)} skipped: {outcome})" for outcome in dict.fromkeys(skipped))
+              + ". Consider raising IK_BASE_SEARCH_MAX_PROPOSALS (optimised search) or "
+              "IK_BASE_SAMPLE_RADIUS / IK_BASE_SAMPLE_MAX_ITER (random samples) in config.py.")
 
 
 @session_log.timed()
-def _solve_chain_with_sampling(planner, movements, seed_base_frame_mm,
-                               brep_id, heading_mm, collisions,
-                               viz=None, urdf=None, base_search="single", soups=None, command="RSIKKeyframe",
-                               *, scene, robot_id, tight_out=None, process=None, bar=None,
-                               tried_out=None, chain_cache=None, margin_out=None):
+def _solve_chain_with_sampling(planner, movements, seed_base_frame_mm, *, process, bar, robot_id, scene, collisions,
+                               base_search="single", brep_id=None, heading_mm=None, soups=None, urdf=None, viz=None,
+                               chain_cache=None, stop=lambda: False, command="RSIKKeyframe"):
     """Solve the M1->M2->M3 IK chain at the bases that ``base_search`` gives, until one works and holds a margin.
 
     The ONE base search of both RSIKKeyframe and RSIKKeyframeAll (``BaseSearch`` in
@@ -1722,295 +1839,175 @@ def _solve_chain_with_sampling(planner, movements, seed_base_frame_mm,
     ``"single"`` is how a user keeps their own base: it is not moved, and a base without a straight way out is only
     warned about.
 
-    Every base that works is certified (`_certify`, collisions on). One under ``config.BASE_TOLERANCE_WARN_SIGMA`` is
-    remembered, and up to ``config.IK_BASE_SEARCH_WEAK_TRIES`` more bases are tried; the best of all is returned.
+    A base is accepted only when the whole chain solves (approach -> assembled -> retreat). With collisions checked:
 
-    A base frame is accepted only when the WHOLE chain solves (approach ->
-    assembled -> retreat) and, with collisions checked, every pose of it keeps wrist 1
-    ``config.OWN_TOOL_MIN_GAP_M`` from the tool on that arm (`_own_tool_check`): a chain
-    that solves with wrist 1 too close fails at that base, as one that collides. The chain itself is solved by
-    ``husky_assembly_tamp.keyframe.ik_keyframe.solve_keyframe_chain`` -- one place, shared with the
-    headless test. This wrapper only adds the Rhino-specific base search: try the
-    seed base, then sample offsets on the WalkableGround brep and re-snap each.
+    - it is skipped when the arms at home hit something there or it has no straight way out (`_why_not_here`);
+    - with the ssik backend it is solved by `_solve_chain_ranked` (every IK branch, most clearance first, the base moved to
+      a larger margin); the gradient backend, and collisions off, use tamp's greedy
+      ``husky_assembly_tamp.keyframe.ik_keyframe.solve_keyframe_chain``;
+    - wrist 1 must keep ``config.OWN_TOOL_MIN_GAP_M`` from the tool on that arm at every pose (`_own_tool_check`);
+    - it is certified (`_certify`). One under ``config.BASE_TOLERANCE_WARN_SIGMA`` is remembered, and up to
+      ``config.IK_BASE_SEARCH_WEAK_TRIES`` more bases are tried; the best of all is returned.
 
-    If ``brep_id`` is None (reuse-saved-base path, RSIKKeyframeAll) the search
-    stands its bases on the WalkableGround nearest the seed (or on ``soups``).
-
-    When ``viz`` is an ``IKSampleVizConduit`` (see ``core.dynamic_preview``), the
-    ghost robot is positioned at each attempt's base frame before the IK call,
-    and a failed/succeeded sample marker is appended after each attempt (idx 0,
-    the seed, is omitted because the seed marker already covers it).
+    The search ends early when a tool at its target overlaps something: no base changes that.
 
     Args:
         planner: the dual-arm planner.
-        movements (dict): ``{"M1": .., "M2": .., "M3": ..}`` from
-            ``process_planning.keyframe_movements``.
-        seed_base_frame_mm (np.ndarray): 4x4 mm base frame to try first.
-        brep_id: WalkableGround brep oid the samples snap to, or None to disable
-            sampling.
-        heading_mm (np.ndarray): heading point (mm) the sampled frames keep their
-            +X toward.
-        collisions (bool): check collisions (the Collisions option).
-        viz: optional ``IKSampleVizConduit`` for live base-sampling visualization
-            (ghost robot + per-attempt markers), or None to disable it.
-        urdf: the robot's URDF; when given, a base whose arms cannot reach the
-            flange targets by distance alone (``core.reach_check``) is skipped
-            without calling the solver.
-        base_search (str): ``"single"``, ``"sample"`` or ``"optimise"`` (see above).
-        soups (list | None): the ground as triangle soups, in place of ``brep_id`` for the
-            optimised search (RSIKKeyframeAll). Without ``brep_id`` the random samples stand on
-            the WalkableGround nearest the seed.
-        command (str): the command name the search's progress lines start with.
+        movements (dict): ``{"M1": .., "M2": .., "M3": ..}`` from ``process_planning.keyframe_movements``.
+        seed_base_frame_mm (np.ndarray): 4x4 mm base frame to start from.
+        process, bar, robot_id: the document as a process, the bar ("bars/B12") and the solved robot ("robots/cindy").
         scene: the bar's J_transfer scene, which the wrist 1 check is synced with.
-        robot_id (str): the solved robot, e.g. "robots/cindy".
-        tight_out (list | None): gets the label of each base ("seed", "optimised 2") whose chain solved but
-            brought wrist 1 too close to its tool, so the caller can say why the search failed.
-        process, bar: the document as a process and the bar ("bars/B12"). Given, with collisions checked:
-            every base is first checked with the arms at home, where the way home ends
-            (`process_planning.home_check`, the monitor's pose and world); with the ssik backend too, each base
-            is solved by `_solve_chain_ranked` (every IK branch, most clearance first, every pair at least
-            ``config.BASE_NUDGE_CLEARANCE_M``, the base moved to a larger margin) instead of tamp's greedy
-            `solve_keyframe_chain`, which stays for the gradient backend and for collisions off.
-        tried_out (list | None): gets ``(label, base frame)`` of every base tried, in order, the seed first (also
-            the ones skipped as out of reach or with the arms at home hitting something), for InspectCandidates.
+        collisions (bool): check collisions (the Collisions option).
+        base_search (str): ``"single"``, ``"sample"`` or ``"optimise"`` (see above).
+        brep_id: the WalkableGround the bases stand on, or None for the one nearest the seed (or ``soups``).
+        heading_mm (np.ndarray | None): the point (mm) the random bases face; None = the seed's heading.
+        soups (list | None): the ground as triangle soups, in place of ``brep_id`` for the optimised search
+            (RSIKKeyframeAll).
+        urdf: the robot's URDF; when given, a base whose arms cannot reach the flange targets by distance alone
+            (``core.reach_check``) is skipped without calling the solver.
+        viz: an ``IKSampleVizConduit`` (``core.dynamic_preview``) that shows the ghost robot at each base and a marker for
+            each base tried (the seed has its own), or None.
         chain_cache (dict | None): InspectCandidates' cache: the ranked solve puts each base's chains there.
-        margin_out (list | None): gets the certified margin of the base handed back, in sigmas (`_certify`), or None
-            when it could not be measured. Nothing with collisions off.
+        stop: asked before each base; True ends the search (Esc) with the best base so far.
+        command (str): the command name the progress lines start with.
 
     Returns:
-        tuple: ``(solved_states, used_base_frame_mm)`` on success where
-        ``solved_states`` is ``{"M1": state, "M2": state, "M3": state}``, or
-        ``(None, None)`` if no sampled base solves the whole chain.
+        tuple: ``(states, base frame, report)``: ``{"M1": state, "M2": state, "M3": state}`` and their 4x4 mm base, both
+        None when no base works. The report has
+
+        - ``tried``: ``(label, base frame)`` of every base, in order, the skipped ones too (InspectCandidates);
+        - ``tight``: the labels of the bases whose chain solved but brought wrist 1 too close to its tool;
+        - ``fixed``: what overlaps with the tools at their targets, "" for nothing;
+        - ``stopped``: True when ``stop`` ended it;
+        - ``margin``: the certified margin of the base handed back, in sigmas; None with collisions off or when it could
+          not be measured.
     """
     check_collision = bool(collisions)
-    ranked = process is not None and check_collision and config.IK_BACKEND == "ssik"
-    rejected = []  # the bases whose chain solved with wrist 1 too close
+    ranked = check_collision and config.IK_BACKEND == "ssik"
+    report = SimpleNamespace(tried=[], tight=[], fixed="", stopped=False, margin=None)
+    skipped = []
     # * Built once for the whole search: the scenes, arm groups and home check every base shares (`_nudge_parts`).
     shared = SimpleNamespace(parts=None, process=process, bar=bar, robot_id=robot_id)
-    home = _nudge_parts(planner, shared, movements).home if process is not None and check_collision else None
+    parts = _nudge_parts(planner, shared, movements) if check_collision else None
     # * Each base's chains, clearest first (the ranked solve fills it): InspectCandidates and the JSON log show them.
     chain_cache = {} if chain_cache is None else chain_cache
 
     # * The optional JSON log (config.IK_JSON_LOG): one line for this bar, written in the `finally` below.
     run = ik_json_log.Run(getattr(config, "IK_JSON_LOG", False), command, bar, base_search=base_search,
                           collisions=check_collision, ranked=ranked)
-
     ordered = [("M1", movements["M1"]), ("M2", movements["M2"]), ("M3", movements["M3"])]
     reach, flange_targets = _reach_inputs(urdf, ordered)
+    warn = float(config.BASE_TOLERANCE_WARN_SIGMA)
+    works = _base_search_module.BestBase(warn, int(config.IK_BASE_SEARCH_WEAK_TRIES))  # the bases that work
 
-    def _attempts():
-        """(label, base frame) in the order to try: the optimised bases; or the seed, then random samples if asked."""
-        optimise = base_search == "optimise" and urdf is not None
-        if not optimise:
-            yield "seed", seed_base_frame_mm
-        if base_search not in ("sample", "optimise"):
-            return
-        ground_id = brep_id
-        if ground_id is None and (soups is None or base_search == "sample"):
-            # A reused (or batch-placed) base comes without its ground: the WalkableGround it stands on.
-            ground_id = _resolve_sampling_brep_for_base(seed_base_frame_mm, None)
-            if ground_id is None and soups is None:
-                print(f"{command}: no WalkableGround under the base; trying the seed base frame only.")
-                if optimise:
-                    yield "seed", seed_base_frame_mm
+    def attempts():
+        """`_base_attempts`, with Esc read before each one: finding the next base takes seconds too."""
+        found = _base_attempts(planner, movements, seed_base_frame_mm, base_search=base_search, brep_id=brep_id,
+                               heading_mm=heading_mm, urdf=urdf, soups=soups, command=command)
+        while not stop():
+            attempt = next(found, None)
+            if attempt is None:
                 return
-        if optimise:
-            # Built lazily: each proposal costs planner collision checks, and the first often solves.
-            try:
-                found = _optimised_bases(planner, movements, ground_id, urdf, seed_base_frame_mm,
-                                         soups=soups, command=command)
-                for number in range(1, int(config.IK_BASE_SEARCH_MAX_PROPOSALS) + 1):
-                    with session_log.step("base_search proposal", str(number)):
-                        frame = next(found, None)
-                    if frame is None:
-                        break
-                    yield f"optimised {number}", frame
-                return
-            except Exception as exc:  # noqa: BLE001 -- fall back to the random samples below
-                session_log.caught(exc)
-                print(f"{command}: optimised base search failed ({type(exc).__name__}: {exc}); "
-                      "trying the seed and bases at random instead.")
-                yield "seed", seed_base_frame_mm
-        if ground_id is None:
-            print(f"{command}: random base samples need a WalkableGround brep; trying the seed base frame only.")
-            return
-        brep = _as_brep(ground_id)
-        sample_heading_mm = heading_mm if heading_mm is not None else _heading_mm_from_base_frame(seed_base_frame_mm)
-        count = int(config.IK_BASE_SAMPLE_MAX_ITER)
-        for number, offset in enumerate(_sample_base_offsets(count, config.IK_BASE_SAMPLE_RADIUS), start=1):
-            sample_origin_mm = seed_base_frame_mm[:3, 3] + offset
-            snapped_origin, normal = _snap_to_brep(brep, sample_origin_mm)
-            if snapped_origin is None:
-                continue
-            try:
-                yield (f"sample {number}/{count}",
-                       _frame_from_origin_normal_heading(snapped_origin, normal, sample_heading_mm))
-            except RuntimeError:
-                continue
+            yield attempt
+        report.stopped = True
+
+    def mark(label, frame, ok):
+        """The marker of a base tried; the seed has its own."""
+        if viz is not None and label != "seed":
+            origin_doc, x_doc, _z = _frame_mm_to_doc_marker(frame)
+            viz.add_tried(origin_doc, x_doc, success=ok)
+
+    def solve_at(label, frame):
+        """The chain at one base: (states or None, the base it ended at, "" or why not as in `_WHY_WORDS`)."""
+        if not ranked:
+            with session_log.step("solve_keyframe_chain", label):
+                solved = ik_keyframe.solve_keyframe_chain(
+                    planner, ordered, frame, check_collision=check_collision, verbose_pairs=check_collision,
+                    # The ssik backend orders cold candidate pairs by distance to
+                    # home; the solver takes it as an explicit argument now.
+                    home_conf_12=config.HUSKY_DUAL_ARM_HOME_CONF_12)
+            why = "" if solved is not None else "reach"
+            # * Wrist 1 against its own tool: an error, as a collision (config.OWN_TOOL_MIN_GAP_M).
+            if solved is not None and check_collision:
+                tight = _own_tool_check(command, scene, robot_id, solved)
+                if tight is None or tight:
+                    solved, why = None, "tight"
+            run.outcome(_WHY_WORDS.get(why, "solved"))
+            return solved, frame, why
+        try:
+            with session_log.step("solve chain ranked", label):
+                solved, moved, why = _solve_chain_ranked(
+                    planner, movements, frame, process=process, bar=bar, robot_id=robot_id, scene=scene,
+                    brep_id=brep_id, command=command, shared=shared, cache=chain_cache, move=base_search != "single")
+        except Exception as exc:  # noqa: BLE001 -- this base fails; the search goes on
+            session_log.caught(exc)
+            print(f"{command}: [x] the chain solve at base frame ({label}) failed ({type(exc).__name__}: {exc}).")
+            return None, frame, "error"
+        chains, fixed = chain_cache.get(frame.tobytes(), ([], ()))
+        if why == "fixed":
+            report.fixed = _fixed_words(fixed)
+        run.outcome(_WHY_WORDS.get(why, "solved"), chains=chains, band=parts.band)
+        return solved, moved, why
 
     # Force redraws on while the viz is driving the ghost preview; many callers
     # wrap this function in `rs.EnableRedraw(False)` which otherwise would
     # short-circuit `sc.doc.Views.Redraw()` from the conduit's setters.
     prev_redraw = rs.EnableRedraw(True) if viz is not None else None
-
-    total = 0
-    skipped = 0
-    homeless = 0  # bases where the arms at home would hit something
-    boxed_in = 0  # bases she could not drive straight out of
-    warn = float(config.BASE_TOLERANCE_WARN_SIGMA)
-    works = _base_search_module.BestBase(warn, int(config.IK_BASE_SEARCH_WEAK_TRIES))  # the bases that work
     try:
-        for idx, (label, base_frame) in enumerate(_attempts()):
+        for idx, (label, frame) in enumerate(attempts()):
             if works.given_up(idx):
                 print(f"{command}: no base holds {warn:.0f} sigma after {works.more} more.")
                 break
-            total = idx + 1
-            if tried_out is not None:
-                tried_out.append((label, np.array(base_frame, dtype=float)))
-            run.base(label, base_frame)
-            origin = base_frame[:3, 3]
-            print(
-                f"RSIKKeyframe: trying base frame ({label}) "
-                f"at ({origin[0]:.1f}, {origin[1]:.1f}, {origin[2]:.1f}) mm ..."
-            )
+            frame = np.array(frame, dtype=float)
+            report.tried.append((label, frame))
+            run.base(label, frame)
+            at = frame[:3, 3]
+            print(f"{command}: trying base frame ({label}) at ({at[0]:.1f}, {at[1]:.1f}, {at[2]:.1f}) mm ...")
             if viz is not None:
-                viz.set_ghost_xform(np_mm_to_xform(base_frame))
-            too_far = reach_check.out_of_reach(base_frame, reach, flange_targets) if reach else []
-            if too_far:
-                print(f"RSIKKeyframe: [x] base frame ({label}) skipped, out of reach: {'; '.join(too_far)}.")
-                run.outcome("out of reach", "; ".join(too_far))
-                if viz is not None and label != "seed":
-                    sample_origin_doc, sample_x_doc, _z = _frame_mm_to_doc_marker(base_frame)
-                    viz.add_tried(sample_origin_doc, sample_x_doc, success=False)
-                skipped += 1
+                viz.set_ghost_xform(np_mm_to_xform(frame))
+            refused = _why_not_here(frame, reach=reach, flange_targets=flange_targets, parts=parts, command=command,
+                                    keep=base_search == "single")
+            if refused is not None:
+                outcome, detail = refused
+                print(f"{command}: [x] base frame ({label}) skipped: {outcome}" + (f" ({detail})." if detail else "."))
+                run.outcome(outcome, detail)
+                skipped.append(outcome)
+                mark(label, frame, False)
                 continue
-            # * The arms at home, where the way home ends: the monitor's pose and world (`process_planning.home_check`).
-            try:
-                home_clear = home is None or home(base_frame) is not None
-            except Exception as exc:  # noqa: BLE001 -- this base fails; the search goes on
-                session_log.caught(exc)
-                print(f"{command}: [x] base frame ({label}): the arms at home could not be checked "
-                      f"({type(exc).__name__}: {exc}).")
-                home_clear = False
-            if not home_clear:
-                print(f"{command}: [x] base frame ({label}) skipped: with the arms at home the robot would hit "
-                      "something there.")
-                homeless += 1
-                run.outcome("arms at home hit something")
-                if viz is not None and label != "seed":
-                    sample_origin_doc, sample_x_doc, _z = _frame_mm_to_doc_marker(base_frame)
-                    viz.add_tried(sample_origin_doc, sample_x_doc, success=False)
-                continue
-            # * A straight way out, backward or forward (config.IK_BASE_SEARCH_DRIVE_MM): she drives in and out by it.
-            boxed = home is not None and not shared.parts.way_out(base_frame)
-            if boxed and base_search == "single":
-                print(f"{command}: WARNING: no straight way out of your base: she hits something within "
-                      f"{float(config.IK_BASE_SEARCH_DRIVE_MM):.0f} mm both backward and forward.")
-            elif boxed:
-                print(f"{command}: [x] base frame ({label}) skipped: no straight way out, she hits something within "
-                      f"{float(config.IK_BASE_SEARCH_DRIVE_MM):.0f} mm both backward and forward.")
-                boxed_in += 1
-                run.outcome("no straight way out")
-                if viz is not None and label != "seed":
-                    sample_origin_doc, sample_x_doc, _z = _frame_mm_to_doc_marker(base_frame)
-                    viz.add_tried(sample_origin_doc, sample_x_doc, success=False)
-                continue
-            solved, too_close = None, False
-            proposed = np.array(base_frame, dtype=float)  # ? the solve may hand back a moved base
-            if ranked:
-                try:
-                    with session_log.step("solve chain ranked", label):
-                        solved, base_frame, why = _solve_chain_ranked(
-                            planner, movements, base_frame, process=process, bar=bar, robot_id=robot_id, scene=scene,
-                            brep_id=brep_id, command=command, shared=shared, cache=chain_cache,
-                            move=base_search != "single")
-                    too_close = why == "tight"
-                    run.outcome("solved" if solved is not None else _WHY_WORDS.get(why, why),
-                                chains=chain_cache.get(proposed.tobytes(), ([],))[0], band=shared.parts.band)
-                except Exception as exc:  # noqa: BLE001 -- this base fails; the search goes on
-                    session_log.caught(exc)
-                    print(f"{command}: [x] the chain solve at base frame ({label}) failed ({type(exc).__name__}: "
-                          f"{exc}).")
-            else:
-                with session_log.step("solve_keyframe_chain", label):
-                    solved = ik_keyframe.solve_keyframe_chain(
-                        planner,
-                        ordered,
-                        base_frame,
-                        check_collision=check_collision,
-                        verbose_pairs=check_collision,
-                        # The ssik backend orders cold candidate pairs by distance to
-                        # home; the solver takes it as an explicit argument now.
-                        home_conf_12=config.HUSKY_DUAL_ARM_HOME_CONF_12,
-                    )
-                # * Wrist 1 against its own tool: an error, as a collision (config.OWN_TOOL_MIN_GAP_M).
-                if solved is not None and check_collision:
-                    tight = _own_tool_check(command, scene, robot_id, solved)
-                    too_close = tight is None or bool(tight)
-                run.outcome(_WHY_WORDS["tight"] if too_close else "solved" if solved is not None else "no chain")
-            if viz is not None and label != "seed":
-                sample_origin_doc, sample_x_doc, _z = _frame_mm_to_doc_marker(base_frame)
-                viz.add_tried(sample_origin_doc, sample_x_doc, success=solved is not None and not too_close)
-            if too_close:
+            solved, base, why = solve_at(label, frame)
+            mark(label, base, solved is not None)
+            if why == "tight":
                 print(f"{command}: [x] chain solved on attempt {idx + 1} ({label}), but wrist 1 is too close to its "
                       "tool: not accepted.")
-                rejected.append(label)
+                report.tight.append(label)
                 continue
-            if solved is not None:
-                print(
-                    f"RSIKKeyframe: [OK] M1->M2->M3 IK chain solved on attempt {idx + 1} ({label})."
-                )
-                run.moved(proposed, base_frame)
-                measured = process is not None and check_collision
-                sigmas = _certify(planner, movements, solved, base_frame, parts=shared.parts, robot_id=robot_id,
-                                  command=command, run=run) if measured else None
-                if works.add(idx, sigmas, (solved, base_frame, label)) or base_search == "single":
+            if solved is None:
+                print(f"{command}: [x] chain IK failed on attempt {idx + 1} ({label}).")
+                if report.fixed:
                     break
-                print(f"{command}: the base ({label}) works, but holds less than {warn:.0f} sigma: looking for a better "
-                      "one.")
                 continue
-            print(f"RSIKKeyframe: [x] chain IK failed on attempt {idx + 1} ({label}).")
+            print(f"{command}: [OK] M1->M2->M3 IK chain solved on attempt {idx + 1} ({label}).")
+            run.moved(frame, base)
+            sigmas = _certify(planner, movements, solved, base, parts=parts, robot_id=robot_id, command=command,
+                              run=run) if check_collision else None
+            if works.add(idx, sigmas, (solved, base, label)) or base_search == "single":
+                break
+            print(f"{command}: the base ({label}) works, but holds less than {warn:.0f} sigma: looking for a better one.")
         if works.best is not None:
-            index, sigmas, (solved, base_frame, label) = works.best
-            run.solved(solved, base_frame, index)
+            index, report.margin, (solved, base, label) = works.best
+            run.solved(solved, base, index)
+            if report.stopped:
+                print(f"{command}: stopped by Esc; taking the best base so far.")
             if works.count > 1:
-                print(f"{command}: taking the best of the {works.count} bases that work: {label}, {sigmas:.1f} sigma.")
-            if margin_out is not None and process is not None and check_collision:
-                margin_out.append(sigmas)
-            return solved, base_frame
+                print(f"{command}: taking the best of the {works.count} bases that work: {label}, "
+                      f"{report.margin:.1f} sigma.")
+            return solved, base, report
     finally:
         run.write()
         if prev_redraw is not None:
             rs.EnableRedraw(prev_redraw)
-    if tight_out is not None:
-        tight_out.extend(rejected)
-    if rejected:
-        print(f"{command}: [X] at {len(rejected)} base(s) ({', '.join(rejected)}) the chain solved, but wrist 1 came "
-              f"within {1000.0 * float(config.OWN_TOOL_MIN_GAP_M):.1f} mm of its tool. RSIKKeyframe's "
-              "InspectCandidates > ResolveCollision moves the base until wrist 1 keeps the gap.")
-    if not total:
-        print(f"{command}: [X] no base to try the arms at: every one near the picked base collides with the arms at home, "
-              "is out of reach or has no straight way out. Pick another base.")
-    elif skipped == total:
-        print(
-            f"RSIKKeyframe: [X] all {total} base frame(s) are out of the arms' reach: "
-            "pick a base closer to the bar (inside the reach spheres)."
-        )
-    else:
-        print(
-            f"RSIKKeyframe: [X] chain IK failed for all {total} attempt(s)"
-            + (f" ({skipped} skipped as out of reach)" if skipped else "")
-            + (f" ({homeless} skipped: the arms at home would hit something there)" if homeless else "")
-            + (f" ({boxed_in} skipped: no straight way out)" if boxed_in else "")
-            + ". Consider raising IK_BASE_SEARCH_MAX_PROPOSALS (optimised search) or "
-            "IK_BASE_SAMPLE_RADIUS / IK_BASE_SAMPLE_MAX_ITER (random samples) in config.py."
-        )
-    return None, None
-
-
-# ---------------------------------------------------------------------------
-# Split user-text writers (one logical concept per key)
-# ---------------------------------------------------------------------------
+    _say_no_base_works(command, report, skipped)
+    return None, None, report
 
 
 def _build_group_pair(state, rcell):
@@ -2436,7 +2433,7 @@ def _preview_solved(solved, movements, scene, robot_id, mesh_mode, prompt, back_
     The one preview of every solved chain: after a normal solve (`_main`) and after ResolveCollision, which passes
     ``back_label="BackToCandidates"``. Starts on the assembled pose; Enter / TogglePose steps through the rest.
     A pose with wrist 1 too close to its tool (`_own_tool_check`) is red, and Accept is not offered: the base search
-    never returns such a chain, but ResolveCollision's last solve can choose a slightly different arm pose.
+    and ResolveCollision never return such a chain with collisions on; with them off nothing checked it before.
 
     Args:
         solved (dict): ``{"M1": approach, "M2": assembled, "M3": retreat}`` solved states.
@@ -2546,9 +2543,7 @@ def _chain_line(chain, band):
 
 
 def _chain_tag(chain, band):
-    """The short form for the prompt: "3.1 mm deep at approach", "clear along the chain", or why there is none."""
-    if chain is None:
-        return "no approach branch leads to it"
+    """The short form for the prompt: "3.1 mm deep at approach" or "clear along the chain"."""
     need = float(config.BASE_NUDGE_CLEARANCE_M)
     nearest = chain.nearest()
     low = chain.distances[nearest] if nearest else band
@@ -2669,7 +2664,7 @@ def _nudge_parts(planner, ctx, movements):
         # ? The arms at home where the way home ends, as the execution monitor plans it.
         home = process_planning.home_check(ctx.process, sc.sticky, ctx.bar,
                                            log=lambda line: print(f"RSIKKeyframe: {line}"))
-        drive_mm = float(getattr(config, "IK_BASE_SEARCH_DRIVE_MM", 0.0))
+        drive_mm = float(config.IK_BASE_SEARCH_DRIVE_MM)
         rcell = planner.client.robot_cell
         groups = dual_arm_ik.resolve_arm_groups(rcell)
         arms = [list(rcell.get_configurable_joint_names(group)) for group in groups]
@@ -2678,7 +2673,7 @@ def _nudge_parts(planner, ctx, movements):
         moving = base_nudge.base_groups(ctx.robot_id, rcell.robot_model, arms, movements["M2"].start_state)
         ctx.parts = SimpleNamespace(
             groups=groups, scenes=scenes, depends=moving.depends,
-            band=base_nudge.RANKING_BAND_M,
+            band=base_nudge.RANKING_BAND_M, snaps={},  # WalkableGround id -> `_ground_snap`
             home=home, way_out=lambda frame: base_search.drives_out(frame, home, drive_mm),
             home_distances=process_planning.home_distances(ctx.process, sc.sticky, ctx.bar, base_nudge.MARGIN_BAND_M,
                                                            log=lambda line: print(f"RSIKKeyframe: {line}")))
@@ -2867,8 +2862,9 @@ def _probe_for(planner, movements, chain, base_mm, parts, robot_id, *, bounded=F
     """
     if bounded:
         ground = _resolve_sampling_brep_for_base(base_mm, brep_id)
-        brep = _as_brep(ground) if ground is not None else None
-        snap = (lambda point: _snap_to_brep(brep, point)) if brep is not None else \
+        if ground is not None and str(ground) not in parts.snaps:
+            parts.snaps[str(ground)] = _ground_snap(ground)
+        snap = parts.snaps[str(ground)] if ground is not None else \
             (lambda point: (np.asarray(point, dtype=float), None))
         home = parts.home
         max_mm, max_deg = float(config.BASE_NUDGE_MAX_MM), float(config.BASE_NUDGE_MAX_DEG)
@@ -2919,8 +2915,8 @@ def _solve_chain_ranked(planner, movements, base_mm, *, process, bar, robot_id, 
 
     Returns:
         tuple: (solved {"M1", "M2", "M3"} states, their base frame (4, 4) mm, "") on success, else (None, `base_mm`,
-        why): "tight" (a chain held but wrist 1 came too close), "close" (no chain keeps the clearance, nor reached it
-        by moving), "collides", "reach" (no chain: an arm cannot reach a target, or no approach branch carries through)
+        why): "tight" (a chain held but wrist 1 came too close), "refused" (a clear chain could not be followed, or
+        compas_fab's check failed it), "close" (no chain keeps the clearance, nor reached it by moving), "collides", "reach" (no chain: an arm cannot reach a target, or no approach branch carries through)
         or "fixed" (a tool at its target overlaps something).
 
     `shared` is the base search's ``SimpleNamespace(parts, process, bar, robot_id)``, so `_nudge_parts` is built once
@@ -2932,25 +2928,24 @@ def _solve_chain_ranked(planner, movements, base_mm, *, process, bar, robot_id, 
     parts = _nudge_parts(planner, shared, movements)
     band, need = parts.band, float(config.BASE_NUDGE_CLEARANCE_M)
     with session_log.step("rank chains", bar):
-        table = base_nudge.chain_table(planner, sc.sticky, robot_id, movements, parts.scenes, base_mm, "M1", {},
+        table = base_nudge.chain_table(planner, sc.sticky, robot_id, movements, parts.scenes, base_mm,
                                        parts.depends, band, parts.groups,
                                        log=lambda line: print(f"{command}: {line}"))
-    chains = sorted((chain for chain in table.chains if chain is not None), key=lambda chain: -chain.lowest(band))
+    chains = sorted(table.chains, key=lambda chain: -chain.lowest(band))
     if cache is not None:
         cache[base_mm.tobytes()] = (chains, table.fixed)
     if table.fixed:
-        pairs = ", ".join(sorted({f"{_short(a)} <-> {_short(b)}" for _role, a, b in table.fixed}))
-        print(f"{command}: [x] {pairs} overlap with the tools at their targets: no IK branch or base changes that.")
+        print(f"{command}: [x] {_fixed_words(table.fixed)} overlap with the tools at their targets: no IK branch or base changes that.")
         return None, base_mm, "fixed"
     if not chains:
         print(f"{command}: [x] no chain of IK branches here: an arm cannot reach a target, or no approach branch "
               "carries through assembled and retreat.")
         return None, base_mm, "reach"
-    tight = False
+    tight = refused = False
 
     def kept(states, rank) -> bool:
         """The last two checks of a chain's poses: wrist 1 against its tool, and compas_fab's full check."""
-        nonlocal tight
+        nonlocal tight, refused
         gaps = _own_tool_check(command, scene, robot_id, states)
         if gaps is None or gaps:
             tight = True
@@ -2958,6 +2953,7 @@ def _solve_chain_ranked(planner, movements, base_mm, *, process, bar, robot_id, 
             return False
         role, why = base_nudge.full_check(planner, states)
         if role:
+            refused = True
             print(f"{command}: chain {rank}: compas_fab's collision check fails at {base_nudge.POSES[role]} ({why}).")
             return False
         return True
@@ -2975,6 +2971,7 @@ def _solve_chain_ranked(planner, movements, base_mm, *, process, bar, robot_id, 
             with session_log.step("follow chain", str(rank)):
                 here = _probe_for(planner, movements, chain, base_mm, parts, robot_id, command=command)(np.zeros(3))
             if not here.allowed:
+                refused = refused or low >= need
                 print(f"{command}: chain {rank} ({_gap_words(low)}): {here.detail or here.why}; trying the next.")
                 continue
             chain = _chain_at(here)
@@ -3001,7 +2998,7 @@ def _solve_chain_ranked(planner, movements, base_mm, *, process, bar, robot_id, 
         if low < need:
             break  # ? the clearest chain that is not clear got its move; the later ones are closer still
     best = chains[0].lowest(band)
-    return None, base_mm, "tight" if tight else ("close" if best >= 0.0 else "collides")
+    return None, base_mm, "tight" if tight else "refused" if refused else "close" if best >= 0.0 else "collides"
 
 
 def _optimize(planner, movements, solved, base_mm, sigmas, *, process, bar, robot_id, scene, brep_id):
@@ -3066,14 +3063,13 @@ def _inspect_ssik_candidates(planner, movements, base_frame_mm, mesh_mode, ctx, 
             try:
                 with session_log.step("InspectCandidates: rank chains", ctx.bar):
                     table = base_nudge.chain_table(
-                        planner, sc.sticky, ctx.robot_id, movements, parts.scenes, frame, "M1", {},
+                        planner, sc.sticky, ctx.robot_id, movements, parts.scenes, frame,
                         parts.depends, parts.band, parts.groups, log=lambda line: print(f"RSIKKeyframe: {line}"))
             except Exception as exc:  # noqa: BLE001 -- this base cannot be shown; the others can
                 session_log.caught(exc)
                 print(f"RSIKKeyframe: the chains at this base could not be measured ({type(exc).__name__}: {exc}).")
                 return None
-            ctx.cache[key] = (sorted((chain for chain in table.chains if chain is not None),
-                                     key=lambda chain: -chain.lowest(parts.band)), table.fixed)
+            ctx.cache[key] = (sorted(table.chains, key=lambda chain: -chain.lowest(parts.band)), table.fixed)
         return ctx.cache[key]
 
     def best_of(frame):
@@ -3800,18 +3796,12 @@ def _main(stack, after):
             resolved = False
             try:
                 # * S
-                print("RSIKKeyframe: solving M1->M2->M3 IK chain ...")
-                too_close_at = []
-                tried_bases = []  # every base the solve tried, for InspectCandidates' NextBase / PrevBase
-                margins = []  # the certified margin of the base that solved
-                solved, used_base = _solve_chain_with_sampling(
-                    planner, movements, seed_base_frame,
-                    brep_id, heading_mm, collisions,
-                    viz=viz, urdf=process.robots[robot_id].urdf, base_search=base_search_mode,
-                    scene=scene, robot_id=robot_id, tight_out=too_close_at,
-                    process=process, bar=bar,
-                    tried_out=tried_bases, chain_cache=inspect_cache, margin_out=margins,
-                )
+                print("RSIKKeyframe: solving M1->M2->M3 IK chain; press Esc to stop after the base in progress ...")
+                escape_pressed()  # forget an Esc from the prompts before
+                solved, used_base, report = _solve_chain_with_sampling(
+                    planner, movements, seed_base_frame, process=process, bar=bar, robot_id=robot_id, scene=scene,
+                    collisions=collisions, base_search=base_search_mode, brep_id=brep_id, heading_mm=heading_mm,
+                    urdf=process.robots[robot_id].urdf, viz=viz, chain_cache=inspect_cache, stop=escape_pressed)
                 # Drop the moving ghost robot but keep the circle + tried markers +
                 # seed arrow, so the "what was tried" history stays on screen without
                 # overlapping the assembled-pose preview shown below.
@@ -3824,11 +3814,14 @@ def _main(stack, after):
                     hint = ("\n\nInspectCandidates shows every chain of IK branches at each base tried, the best "
                             "base first (NextBase / PrevBase); ResolveCollision there moves the base to clear one."
                             if allow_inspect else "")
-                    wrist = (f"\n\nAt {len(too_close_at)} base(s) ({', '.join(too_close_at)}) the chain solved, but "
+                    wrist = (f"\n\nAt {len(report.tight)} base(s) ({', '.join(report.tight)}) the chain solved, but "
                              f"wrist 1 came within {1000.0 * float(config.OWN_TOOL_MIN_GAP_M):.1f} mm of its tool "
-                             "(the poses are in the command history)." if too_close_at else "")
-                    rs.MessageBox("IK failed for the assembly chain (all samples exhausted)." + wrist + hint, 0,
-                                  "RSIKKeyframe")
+                             "(the poses are in the command history)." if report.tight else "")
+                    why = (f"No base works so far: you stopped the search after {len(report.tried)} base(s)." if report.stopped
+                           else f"IK failed: {report.fixed} overlap with the tools at their targets. No base or arm pose "
+                           "changes that: move the tool on the bar, or what it hits." if report.fixed
+                           else "IK failed for the assembly chain (all samples exhausted).")
+                    rs.MessageBox(why + wrist + hint, 0, "RSIKKeyframe")
                     # * What ResolveCollision needs; its preview is the one below (BackToCandidates
                     #   instead of RetrySameBase), and what the user decides there comes back here.
                     resolve_ctx = SimpleNamespace(
@@ -3844,8 +3837,8 @@ def _main(stack, after):
                             decided = _inspect_ssik_candidates(
                                 planner, movements, seed_base_frame, mesh_mode, resolve_ctx,
                                 # ? The optimised search does not try the arms at the picked base: shown all the same.
-                                bases=tried_bases + ([] if any(label == "seed" for label, _frame in tried_bases)
-                                                     else [("your base", seed_base_frame)]),
+                                bases=report.tried + ([] if any(label == "seed" for label, _frame in report.tried)
+                                                      else [("your base", seed_base_frame)]),
                             )
                             if decided is not None:
                                 break
@@ -3891,8 +3884,8 @@ def _main(stack, after):
                         moved = _move_words(seed_base_frame, used_base, _turn_deg(seed_base_frame, used_base))
                         print(f"RSIKKeyframe: the chain solved at a base {moved} from yours.")
                         prompt = f"IK preview at a base {moved} from yours. " + prompt[len("IK preview ready. "):]
-                    sigmas = margins[-1] if margins else None
-                    prompt += _margin_note(sigmas)
+                    sigmas = report.margin
+                    prompt += _margin_note(sigmas, collisions)
                     while True:
                         action = _preview_solved(
                             solved, movements, scene, robot_id, mesh_mode, prompt,

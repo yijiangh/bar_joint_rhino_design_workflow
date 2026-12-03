@@ -119,6 +119,8 @@ class BuildResult:
 
     process: Process
     problems: List[str] = field(default_factory=list)
+    #: The held bars whose hold or release is planned but left out, e.g. "bars/B47": no grasp is picked.
+    missing_holds: List[str] = field(default_factory=list)
 
 
 def shifted(pose: Pose, direction: Sequence[float], distance: float) -> Pose:
@@ -389,6 +391,7 @@ def build_actions(process: Process, schedule: Sequence[Tuple[str, str]], bars: D
     actions: Dict[str, Action] = {}
     order: List[str] = []
     problems: List[str] = []
+    missing_holds: List[str] = []
 
     def keep(index: int, action: Action) -> None:
         """Add an action to the process, unless it belongs to the silent prefix."""
@@ -412,6 +415,8 @@ def build_actions(process: Process, schedule: Sequence[Tuple[str, str]], bars: D
         if record is None:
             problems.append(f"{bar} {kind}: no {'keyframe' if kind in ('J', 'R') else 'hold'} record; "
                             f"action left out")
+            if kind in ("H", "HR") and index >= record_from and bar not in missing_holds:
+                missing_holds.append(bar)
             continue
         {"J": builder.jointing, "R": builder.release, "H": builder.holding,
          "HR": builder.holding_release}[kind](record)
@@ -422,7 +427,7 @@ def build_actions(process: Process, schedule: Sequence[Tuple[str, str]], bars: D
         keep(index, Action(id=f"{name}_{suffix}", type=type_, robot=record.robot, bar=bar,
                            movements=tuple(builder.movements[first:]), ground=tuple(record.ground),
                            supports_until=tuple(supports), label=_label(kind, bar, record.robot)))
-    return BuildResult(replace(process, actions=actions, schedule=tuple(order), folder=None), problems)
+    return BuildResult(replace(process, actions=actions, schedule=tuple(order), folder=None), problems, missing_holds)
 
 
 def cut_to_range(process: Process, schedule: Sequence[Tuple[str, str]], holds: Dict[str, HoldRecord], first: str,

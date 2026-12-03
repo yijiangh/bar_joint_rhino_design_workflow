@@ -15,7 +15,7 @@ check runs on Cindy's planning world (PyBullet); when it cannot run, the export 
 After the write it checks every pose of the plan for collisions of any robot (`core.ik_check.plan_collisions`, what
 CheckIK runs; about a minute for 34 bars). The plan checks (B) do not look for them. A collision does not stop the
 export: the files are there, and the final box opens with a warning that names each pose. So does every hold whose
-support robot has no arm pose: that robot is missing from the check until its next hold.
+support robot has no arm pose or no grasp picked: that robot is missing from the check until its next hold.
 
 First it asks which bars to export (`core.rhino_export_range`): Enter or All exports every bar; FromBar / UntilBar pick
 a range. A range export holds the bars up to Until and the actions of From..Until, the earlier bars built in its first
@@ -238,15 +238,19 @@ def _stop_on_own_tool(process, command, config) -> bool:
     return True
 
 
-def _collision_warning(process, command) -> tuple:
-    """Check every pose of the plan for collisions: ``(text for the command history, text for the box or "")``."""
+def _collision_warning(process, missing_holds, command) -> tuple:
+    """Check every pose of the plan for collisions: ``(text for the command history, text for the box or "")``.
+
+    Args:
+        missing_holds: `SourceResult.missing_holds`, the planned holds that are not in the process.
+    """
     print(f"{command}: checking every pose of the plan for collisions (about a minute for 34 bars) ...")
-    unposed = []
+    unposed = [f"{bar.split('/')[-1]}: no grasp picked" for bar in missing_holds]
     try:
         with session_log.step("check the plan for collisions"):
             from core import ik_check  # ? PyBullet: imported only for this check
             ik_check = importlib.reload(ik_check)
-            unposed = ik_check.holds_without_pose(process)
+            unposed += ik_check.holds_without_pose(process)
             hits, unchecked, poses = ik_check.plan_collisions(process, sc.sticky, log=lambda *_: None)
     except Exception as exc:  # noqa: BLE001 -- the box says so
         session_log.caught(exc)
@@ -357,7 +361,7 @@ def export(command: str = "RSExportProcess") -> None:
     lines += stale_ik_lines(stale)
     lines.append(f"Wrist 1 against its tool: every saved pose keeps {1000.0 * float(config.OWN_TOOL_MIN_GAP_M):.1f} mm")
     # ? On the document's process, as the wrist 1 check above. Last in the history, first in the box.
-    collision_text, collision_box = _collision_warning(result.process, command)
+    collision_text, collision_box = _collision_warning(result.process, result.missing_holds, command)
     print("\n".join(lines + [collision_text]))
     stale_note = (f"\n\nSTALE IK on {len(stale)} bar(s) (plan check B15): their saved robot poses no longer reach "
                   "the bars' tools. Re-run RSIKKeyframe on them, then export again." if stale else "")

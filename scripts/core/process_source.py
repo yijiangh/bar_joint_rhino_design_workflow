@@ -61,6 +61,8 @@ class SourceResult:
     problems: List[str] = field(default_factory=list)
     #: Body id -> the Rhino object it was read from (bar curve, joint block, ground or environment object).
     objects: Dict[str, object] = field(default_factory=dict)
+    #: `BuildResult.missing_holds`: planned holds that are not in the process.
+    missing_holds: List[str] = field(default_factory=list)
 
 
 # --- --- --- --- --- PURE HELPERS (no Rhino) --- --- --- --- ---
@@ -303,7 +305,8 @@ class RhinoProcessSource:
                 process, schedule, records, holds, insert_distance=config.LM_APPROACH_DISTANCE / 1000.0,
                 retreat_distance=config.LM_RETREAT_DISTANCE / 1000.0,
                 support_distance=config.SUPPORT_LM_DISTANCE_MM / 1000.0, record_from=record_from)
-        return SourceResult(result.process, self.problems + result.problems, dict(self.objects))
+        return SourceResult(result.process, self.problems + result.problems, dict(self.objects),
+                            result.missing_holds)
 
     def _versions(self):
         """The process's `writer` and `producer`: the core's and this repository's commit, from git.

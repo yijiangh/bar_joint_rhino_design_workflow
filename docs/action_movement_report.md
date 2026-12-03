@@ -407,7 +407,7 @@ the builder must be callable both before and after IK exists.
    Grasps are never generated automatically.
 5. **Base pick** on a `WalkableGround` brep with X's ghost robot; written
    immediately (`support_robot_base_frame_world_mm`).
-6. **Solve held then approach** with `_solve_support_pair_with_sampling`:
+6. **Solve held then approach** with `core.support_base.solve_hold`:
    IK for the flange at the grasp (held, gripper allowed to touch the held
    bar), then IK for the approach flange (gripper NOT allowed to touch it)
    seeded from the held configuration so both sit on the same IK branch; both

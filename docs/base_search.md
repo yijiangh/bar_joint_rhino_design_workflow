@@ -1,7 +1,7 @@
 # Base search: math and algorithm
 
-How RSIKKeyframe and RSIKKeyframeAll choose where to try the IK chain when the picked base fails
-(`BaseSearch = Optimised`). Code: `scripts/core/base_region.py` (geometry and cost),
+How RSIKKeyframe and RSIKKeyframeAll choose where to try the IK chain around the picked base
+(`BaseSearch = Optimised`, the default). Code: `scripts/core/base_region.py` (geometry and cost),
 `scripts/core/base_search.py` (search), `scripts/core/base_search_viz.py` (debug trace).
 Default values are from `scripts/core/config.py` (`IK_BASE_SEARCH_*`).
 
@@ -158,7 +158,7 @@ Each evaluation, in order (the first that applies returns 1000 and stops):
 | otherwise: compute $J$ | planner call + clearance | green circle, long arrow |
 
 The descent returns the cheapest base it evaluated. A descent whose start is already the cheapest returns the
-start; for the seed's descent nothing is then proposed.
+start, the seed included: it is then proposed as it is.
 
 **Home check** (`HomeCheck`). The robot with its arms at the home configuration, on the retreat scene (the new
 bar in place and let go). Two checks:

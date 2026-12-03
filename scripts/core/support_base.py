@@ -72,16 +72,7 @@ def searched_bases(check, reach: dict, seed_mm, tool0_mm, soups, log=print) -> I
     return base_search.proposals(
         soups, base_region.constraints(reach, targets), check,
         lambda point_mm: _ground().closest_point_on_meshes(soups, point_mm),
-        step_mm=float(config.IK_BASE_SEARCH_STEP_MM), yaw_steps=int(config.IK_BASE_SEARCH_YAW_STEPS),
-        prefer=float(config.IK_BASE_SEARCH_PREFERRED_EXTENSION),
-        near_m=float(config.IK_BASE_SEARCH_CLEARANCE_MM) / 1000.0,
-        weight=float(config.IK_BASE_SEARCH_CLEARANCE_WEIGHT), spacing_mm=float(config.IK_BASE_SEARCH_SPACING_MM),
-        close_mm=float(config.IK_BASE_SEARCH_CLOSE_MM),
-        max_checks=int(config.IK_BASE_SEARCH_MAX_CHECKS), refine_evals=int(config.IK_BASE_SEARCH_REFINE_EVALS),
-        seed_frame_mm=seed_mm, radius_mm=float(config.IK_BASE_SAMPLE_RADIUS),
-        facing_range=float(np.radians(config.IK_BASE_SEARCH_FACING_DEG)),
-        headings_per_cell=int(config.IK_BASE_SEARCH_HEADINGS_PER_CELL), free=check.free,
-        drive_mm=float(config.IK_BASE_SEARCH_DRIVE_MM), log=log)
+        seed_frame_mm=seed_mm, free=check.free, log=log, **base_search.search_settings())
 
 
 def random_bases(seed_mm, soups) -> Iterator[np.ndarray]:

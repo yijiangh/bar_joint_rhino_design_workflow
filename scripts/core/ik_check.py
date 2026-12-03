@@ -307,6 +307,19 @@ def missing_keyframes(has_assembly: bool, has_support: bool, hold_robot: str = N
     return out
 
 
+def saved_hold_works(process, store: dict, bar_id: str, collisions: bool = True, log=print) -> bool:
+    """Does the hold saved on a bar still reach its targets and, with `collisions`, touch nothing while it lasts?
+
+    False too when no arm pose is saved.
+    """
+    from core import process_planning
+
+    if bar_id in reach_problems(process)[1]:
+        return False
+    found = process_planning.saved_hold_collisions(process, store, f"bars/{bar_id}", log=log)
+    return found is not None and (not collisions or not found)
+
+
 def holds_without_pose(process) -> list:
     """Every hold whose support robot has no arm pose, e.g. "B47 held by alice", in schedule order.
 

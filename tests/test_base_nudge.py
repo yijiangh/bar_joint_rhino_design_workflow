@@ -173,14 +173,13 @@ def _with_box_behind(setup, gap: float = 0.020):
 
 @contextmanager
 def _reach_chain(setup, process):
-    """At the seed (the world origin), with the planner lent: the chain through the candidate holding the reach pose.
+    """At the seed (the world origin), with the planner lent: the clearest chain through the reach pose at assembled.
 
     Yields:
         SimpleNamespace: planner, movements, scenes, groups (left, right), moving (`BaseGroups`), band (first pass),
         table (`ChainTable`), chain.
     """
     from husky_assembly_tamp.keyframe import dual_arm_ik
-    from husky_assembly_tamp.keyframe.ik_keyframe import frame_to_mm4
     from core.process_planning import KEYFRAME_MOVEMENTS, keyframe_movements, movement
 
     _process, store, reach, _, _rebuild = setup
@@ -192,24 +191,20 @@ def _reach_chain(setup, process):
         rcell = planner.client.robot_cell
         groups = dual_arm_ik.resolve_arm_groups(rcell)
         arms = [list(rcell.get_configurable_joint_names(group)) for group in groups]
-        targets = movements["M2"].target_ee_frames
-        enumerated = {"M2": dual_arm_ik.enumerate_ssik_candidate_pairs(
-            planner, movements["M2"].start_state, seed, frame_to_mm4(targets["left"]), frame_to_mm4(targets["right"]),
-            groups=groups)}
         moving = base_nudge.base_groups("robots/cindy", rcell.robot_model, arms, movements["M2"].start_state)
         band = base_nudge.RANKING_BAND_M
-        table = base_nudge.chain_table(planner, store, "robots/cindy", movements, scenes, seed, "M2", enumerated,
-                                       moving.depends, band, groups)
-        # * The candidate holding the reach pose (the bar was built from it).
+        table = base_nudge.chain_table(planner, store, "robots/cindy", movements, scenes, seed, moving.depends, band,
+                                       groups)
+        # * The bar was built from the reach pose: some chain goes through it.
         wanted = np.array([reach[name] for joints in arms for name in joints])
-        gaps = [np.max(np.abs(base_nudge.wrapped(
-            np.array([dict(zip(c["state"].robot_configuration.joint_names,
-                               c["state"].robot_configuration.joint_values))[n] for j in arms for n in j]) - wanted)))
-                for c in enumerated["M2"]["candidates"]]
-        index = int(np.argmin(gaps))
-        assert gaps[index] < 1e-3
-        chain = table.chains[index]
-        assert chain is not None
+
+        def off(chain):
+            at = np.array([chain.configurations["M2"][name] for joints in arms for name in joints])
+            return np.max(np.abs(base_nudge.wrapped(at - wanted)))
+
+        through = [chain for chain in table.chains if off(chain) < 1e-3]
+        assert through
+        chain = max(through, key=lambda chain: chain.lowest(band))
         yield SimpleNamespace(planner=planner, movements=movements, scenes=scenes, groups=groups, moving=moving,
                               band=band, table=table, chain=chain, store=store, process=process)
 
@@ -318,13 +313,13 @@ def test_the_ranked_solve_finds_a_chain_at_least_as_clear_as_tamps_without_its_c
         real, calls = at.planner.check_collision, []
         monkeypatch.setattr(at.planner, "check_collision", lambda *a, **k: (calls.append(1), real(*a, **k))[1])
         started = time.perf_counter()
-        table = base_nudge.chain_table(at.planner, at.store, "robots/cindy", at.movements, at.scenes, np.eye(4), "M1",
-                                       {}, at.moving.depends, at.band, at.groups)
+        table = base_nudge.chain_table(at.planner, at.store, "robots/cindy", at.movements, at.scenes, np.eye(4),
+                                       at.moving.depends, at.band, at.groups)
         ranked_s = time.perf_counter() - started
         monkeypatch.setattr(at.planner, "check_collision", real)
         assert calls == []  # branches listed without a single compas_fab collision check
         assert not table.fixed
-        chains = sorted((c for c in table.chains if c is not None), key=lambda c: -c.lowest(at.band))
+        chains = sorted(table.chains, key=lambda c: -c.lowest(at.band))
         assert chains
         best = chains[0]
         trial = _probe(SimpleNamespace(**{**vars(at), "chain": best}), at.band)(np.zeros(3))

@@ -289,6 +289,27 @@ def hold_collisions(process: Process, store: dict, bar: str, base: Pose, held: M
 
 
 @session_log.timed()
+def saved_hold_collisions(process: Process, store: dict, bar: str, log=print) -> Optional[List[str]]:
+    """What the hold saved on a bar collides with: where it grips, where it lets go, and at Cindy's poses in between.
+
+    Returns:
+        list[str] | None: The pairs of the first moment that collides, empty if clear; None when no base or arm pose is
+        saved.
+    """
+    p = short(bar)
+    opening, retreat = process.actions[f"{p}_HR"].movements[:2]
+    robot_id = process.actions[f"{p}_H"].robot
+    robot = opening.start.robots.get(robot_id)
+    approach = ((retreat.target.joints if retreat.target else None) or {}).get(robot_id)
+    if robot is None or robot.base is None or not robot.joints or not approach:
+        return None
+    pairs = _hold_pairs(process, store, robot_id, hold_scene(process, bar), robot.base, robot.joints, log)
+    if pairs:
+        return [f"where it grips: {a} x {b}" for a, b in pairs]
+    return hold_collisions(process, store, bar, robot.base, robot.joints, approach, log=log)
+
+
+@session_log.timed()
 def hold_grasp_collisions(process: Process, store: dict, bar: str, base: Pose, held: Mapping[str, float],
                           log=print) -> List[str]:
     """What the closed-in gripper itself hits during a hold: the grasp fixes where it is, so no other base helps.

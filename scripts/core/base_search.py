@@ -410,6 +410,21 @@ def _clear_heading(at, normal, yaw: float, arm_cost: float, limits, check: Calla
     return None
 
 
+def search_settings() -> dict:
+    """`proposals`' settings from `config.IK_BASE_SEARCH_*`, the same for Cindy and the support robots."""
+    from core import config  # noqa: PLC0415 -- read at each search: the commands reload it
+
+    return dict(
+        step_mm=float(config.IK_BASE_SEARCH_STEP_MM), yaw_steps=int(config.IK_BASE_SEARCH_YAW_STEPS),
+        prefer=float(config.IK_BASE_SEARCH_PREFERRED_EXTENSION),
+        near_m=float(config.IK_BASE_SEARCH_CLEARANCE_MM) / 1000.0,
+        weight=float(config.IK_BASE_SEARCH_CLEARANCE_WEIGHT), spacing_mm=float(config.IK_BASE_SEARCH_SPACING_MM),
+        close_mm=float(config.IK_BASE_SEARCH_CLOSE_MM), max_checks=int(config.IK_BASE_SEARCH_MAX_CHECKS),
+        refine_evals=int(config.IK_BASE_SEARCH_REFINE_EVALS), radius_mm=float(config.IK_BASE_SAMPLE_RADIUS),
+        facing_range=float(np.radians(config.IK_BASE_SEARCH_FACING_DEG)),
+        headings_per_cell=int(config.IK_BASE_SEARCH_HEADINGS_PER_CELL), drive_mm=float(config.IK_BASE_SEARCH_DRIVE_MM))
+
+
 def proposals(soups, limits: Sequence[base_region.Constraint], check: Callable, snap: Callable, *,
               step_mm: float, yaw_steps: int, prefer: float, near_m: float, weight: float, spacing_mm: float,
               max_checks: int, refine_evals: int, seed_frame_mm=None, radius_mm: float = 0.0,

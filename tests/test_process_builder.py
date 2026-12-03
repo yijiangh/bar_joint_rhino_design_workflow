@@ -224,6 +224,7 @@ def test_missing_records_are_reported():
     assert result.process.schedule == ("B1_J", "B1_R", "B2_J", "B2_R", "B3_J", "B3_R")
     # * The H and HR left out, and B2's mixed halves (D9).
     assert len(result.problems) == 3 and all("bars/B2" in p for p in result.problems)
+    assert result.missing_holds == ["bars/B2"]  # once, for H and HR: the export warns of it
 
 
 def test_bars_without_a_record_are_placed_by_hand_at_their_place(tmp_path):

@@ -76,6 +76,7 @@ def searched_bases(check, reach: dict, seed_mm, tool0_mm, soups, log=print) -> I
         prefer=float(config.IK_BASE_SEARCH_PREFERRED_EXTENSION),
         near_m=float(config.IK_BASE_SEARCH_CLEARANCE_MM) / 1000.0,
         weight=float(config.IK_BASE_SEARCH_CLEARANCE_WEIGHT), spacing_mm=float(config.IK_BASE_SEARCH_SPACING_MM),
+        close_mm=float(config.IK_BASE_SEARCH_CLOSE_MM),
         max_checks=int(config.IK_BASE_SEARCH_MAX_CHECKS), refine_evals=int(config.IK_BASE_SEARCH_REFINE_EVALS),
         seed_frame_mm=seed_mm, radius_mm=float(config.IK_BASE_SAMPLE_RADIUS),
         facing_range=float(np.radians(config.IK_BASE_SEARCH_FACING_DEG)),

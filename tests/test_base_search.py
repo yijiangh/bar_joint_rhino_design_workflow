@@ -231,3 +231,26 @@ def test_a_base_that_could_not_be_certified_is_taken_only_when_no_other_works():
     assert not after.add(0, 0.4, "weak")
     assert not after.add(1, None, "unmeasured")
     assert after.best[2] == "weak" and after.count == 2
+
+
+def test_when_the_ground_is_used_up_it_is_walked_once_more_closer_to_the_bases_tried():
+    """With a spacing that covers the whole search circle, one base tried leaves no other (B40's corridor). Then
+    `close_mm` gives more, each at least that far from every one before it that faces a similar way."""
+    import itertools
+
+    from core import base_search
+
+    def bases(**options):
+        settings = dict(SETTINGS, refine_evals=0, spacing_mm=5000.0, **options)
+        return list(itertools.islice(base_search.proposals([GROUND], LIMITS, lambda frame: 1.0, _snap,
+                                                      seed_frame_mm=_seed(-750.0, 100.0), log=lambda line: None,
+                                                      **settings), 6))
+
+    def similar(a, b):
+        return abs((base_search.frame_yaw(a) - base_search.frame_yaw(b) + np.pi) % (2 * np.pi) - np.pi) < base_search.SIMILAR
+
+    few, more = bases(), bases(close_mm=50.0)
+    assert 0 < len(few) < len(more)
+    assert np.allclose(few, more[:len(few)])  # what came before is as it was
+    for a, b in itertools.combinations(more, 2):
+        assert not similar(a, b) or np.hypot(*(a[:2, 3] - b[:2, 3])) >= 50.0 - 1e-6

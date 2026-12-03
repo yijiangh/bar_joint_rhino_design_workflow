@@ -36,6 +36,10 @@ When the cells are used up at their cheapest heading, they are walked once more 
 (`HEADINGS_PER_CELL`), cheapest first and at least 20 degrees apart. Cells that collide keep their neighbours (75 mm,
 10 degrees) from being asked too; that only saves checks.
 
+When they are used up then too, and no base is good enough yet, they are walked a last time, now only 50 mm from the bases
+tried (`IK_BASE_SEARCH_CLOSE_MM`). In a corridor 200 mm can cover every place there is: B40 took a base with 1.1 sigma,
+because the good one stood 84 mm from a base without a way out. Bars solved before that point are not affected.
+
 Nothing is random. Limits: 20 bases tried (`MAX_PROPOSALS`), 300 cells checked per walk (`MAX_CHECKS`; the descents'
 own checks come on top).
 
@@ -146,7 +150,7 @@ Each evaluation, in order (the first that applies returns 1000 and stops):
 | Rule | Cost of checking | Trace mark |
 |---|---|---|
 | more than 1000 mm from the seed in plan | none | none |
-| within 200 mm of a failed base and turned less than 45 degrees from it | none | none |
+| within 200 mm (last walk: 50 mm) of a failed base and turned less than 45 degrees from it | none | none |
 | turned more than 90 degrees from the seed's heading | none | none |
 | off the ground (the ground point is more than 1 mm away in plan) | snap to ground | none |
 | a target out of reach (section 3) | closed form | none |

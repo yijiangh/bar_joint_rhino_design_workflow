@@ -657,6 +657,9 @@ IK_BASE_SEARCH_DRIVE_MM = 1000.0
 # another way (45 deg or more). Closer, the search circles one bad spot: seven hard bars took 44
 # tries at 50 mm, 24 at 100, 20 at 200 (and B52 failed at 50 and 100).
 IK_BASE_SEARCH_SPACING_MM = 200.0
+# Only when no ground is left at that distance and no base is good enough yet: once more, this far from the bases tried.
+# In a corridor 200 mm can cover every place there is (B40). 0 = off.
+IK_BASE_SEARCH_CLOSE_MM = 50.0
 IK_BASE_SEARCH_MAX_CHECKS = 300           # grid cells collision-checked per run, ~12 ms each
 # Headings a grid cell is collision-checked at before it is given up: its cheapest first, then
 # the next cheapest at least 20 deg apart; 10 covers every heading within FACING_DEG (90) of

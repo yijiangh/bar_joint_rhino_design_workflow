@@ -414,7 +414,8 @@ def proposals(soups, limits: Sequence[base_region.Constraint], check: Callable, 
               step_mm: float, yaw_steps: int, prefer: float, near_m: float, weight: float, spacing_mm: float,
               max_checks: int, refine_evals: int, seed_frame_mm=None, radius_mm: float = 0.0,
               facing_range: float = np.pi, headings_per_cell: int = 1, drive_mm: float = 0.0,
-              free: Optional[Callable] = None, log=print, trace: Optional[Trace] = None) -> Iterator[np.ndarray]:
+              close_mm: float = 0.0, free: Optional[Callable] = None, log=print,
+              trace: Optional[Trace] = None) -> Iterator[np.ndarray]:
     """Yield base frames (4, 4, translation in mm) for the caller to try the arms at: the loop of the module docstring.
 
     Asking for the next one says that the arms failed at the last.
@@ -429,7 +430,9 @@ def proposals(soups, limits: Sequence[base_region.Constraint], check: Callable, 
         near_m, weight: The clearance penalty (see `crowding`).
         spacing_mm: Starts and descents stay at least this far from every failed base that faces a similar way
             (`SIMILAR`).
-        max_checks: How many grid cells may be collision-checked in each of the two walks (the descents' checks come
+        close_mm: When the cells are used up, they are walked once more at this distance from the bases tried, instead of
+            `spacing_mm`; 0 = no such walk.
+        max_checks: How many grid cells may be collision-checked in each of the walks (the descents' checks come
             on top).
         refine_evals: Cost evaluations per descent; 0 = yield the start as it is.
         seed_frame_mm: The base the user picked (4, 4), the first start, or None to search the whole ground at any
@@ -485,8 +488,10 @@ def proposals(soups, limits: Sequence[base_region.Constraint], check: Callable, 
 
     bounds = dict(seed_mm=seed_mm, radius_mm=radius_mm, facing=facing, facing_range=facing_range)
 
+    spacing = float(spacing_mm)
+
     def fail(frame) -> None:
-        failed.add(frame[0, 3], frame[1, 3], spacing_mm, frame_yaw(frame), SIMILAR)
+        failed.add(frame[0, 3], frame[1, 3], spacing, frame_yaw(frame), SIMILAR)
 
     def base_from(at, yaw, start, frame, where) -> Optional[np.ndarray]:
         """Descend from a start; the base to propose, or None when nothing usable was found from it."""
@@ -534,8 +539,14 @@ def proposals(soups, limits: Sequence[base_region.Constraint], check: Callable, 
             + ("within the search radius of the picked base, facing its way, " if seed_mm is not None else "")
             + "has every flange target within the arms' reach.")
         return
-    # The cells, cheapest first: each at its cheapest heading, then turned.
-    for count in [1] + ([int(headings_per_cell)] if int(headings_per_cell) > 1 else []):
+    # The cells, cheapest first: each at its cheapest heading, then turned. In a corridor one base's spacing can cover every
+    # place there is, so last once more, closer to the bases tried (B40: a good base stood 84 mm from one without a way out).
+    turned = max(1, int(headings_per_cell))
+    walks = [(1, spacing)] + ([(turned, spacing)] if turned > 1 else [])
+    if 0.0 < float(close_mm) < spacing:
+        walks.append((turned, float(close_mm)))
+    for count, spacing in walks:
+        failed.rows[:, 2] = spacing
         checks = 0
         for row in range(len(points)):
             if checks >= max_checks:

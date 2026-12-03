@@ -222,6 +222,22 @@ def test_esc_leaves_the_remaining_bars_unmeasured_and_says_so(monkeypatch):
     assert [r.tolerance_line for r in reports[2:]] == ["not measured (Esc)"] * 2
 
 
+def test_a_hold_whose_support_robot_has_no_arm_pose_is_named():
+    """The export says it: without a pose that robot is not in the scenes the collision check looks at (B47)."""
+    from types import SimpleNamespace
+
+    def action(type_, bar, robot, *joints):
+        moves = [SimpleNamespace(target=j if j is None else SimpleNamespace(joints=j)) for j in joints]
+        return SimpleNamespace(type=type_, bar=f"bars/{bar}", robot=f"robots/{robot}", movements=moves)
+
+    actions = {"B1_J": action("bar_jointing", "B1", "cindy", None, {}),
+               "B1_H": action("bar_holding", "B1", "alice", None, {"robots/alice": {"j": 0.0}}),
+               "B2_H": action("bar_holding", "B2", "belle", None, {"robots/belle": None}),
+               "B3_H": action("bar_holding", "B3", "alice", None, {})}
+    process = SimpleNamespace(actions=actions, schedule=["B1_J", "B1_H", "B3_H", "B2_H"])
+    assert ik_check.holds_without_pose(process) == ["B3 held by alice", "B2 held by belle"]
+
+
 def test_plan_collisions_names_the_pose_and_never_passes_a_failed_check(monkeypatch):
     from types import SimpleNamespace
 

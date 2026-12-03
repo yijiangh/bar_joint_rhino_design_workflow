@@ -14,7 +14,8 @@ check runs on Cindy's planning world (PyBullet); when it cannot run, the export 
 
 After the write it checks every pose of the plan for collisions of any robot (`core.ik_check.plan_collisions`, what
 CheckIK runs; about a minute for 34 bars). The plan checks (B) do not look for them. A collision does not stop the
-export: the files are there, and the final box opens with a warning that names each pose.
+export: the files are there, and the final box opens with a warning that names each pose. So does every hold whose
+support robot has no arm pose: that robot is missing from the check until its next hold.
 
 First it asks which bars to export (`core.rhino_export_range`): Enter or All exports every bar; FromBar / UntilBar pick
 a range. A range export holds the bars up to Until and the actions of From..Until, the earlier bars built in its first
@@ -240,18 +241,23 @@ def _stop_on_own_tool(process, command, config) -> bool:
 def _collision_warning(process, command) -> tuple:
     """Check every pose of the plan for collisions: ``(text for the command history, text for the box or "")``."""
     print(f"{command}: checking every pose of the plan for collisions (about a minute for 34 bars) ...")
+    unposed = []
     try:
         with session_log.step("check the plan for collisions"):
             from core import ik_check  # ? PyBullet: imported only for this check
-            hits, unchecked, poses = importlib.reload(ik_check).plan_collisions(process, sc.sticky, log=lambda *_: None)
+            ik_check = importlib.reload(ik_check)
+            unposed = ik_check.holds_without_pose(process)
+            hits, unchecked, poses = ik_check.plan_collisions(process, sc.sticky, log=lambda *_: None)
     except Exception as exc:  # noqa: BLE001 -- the box says so
         session_log.caught(exc)
         hits, unchecked, poses = [], [f"the whole plan: {type(exc).__name__}: {exc}"], 0
-    if not hits and not unchecked:
+    if not hits and not unchecked and not unposed:
         return f"Collisions: none at the {poses} poses of the plan", ""
     full, box = [], []
     for wrong, head in ((hits, f"DO NOT RUN THIS PLAN: ROBOTS COLLIDE at {len(hits)} pose(s)"),
-                        (unchecked, "NOT CHECKED FOR COLLISIONS")):
+                        (unchecked, "NOT CHECKED FOR COLLISIONS"),
+                        (unposed, f"NO ARM POSE FOR {len(unposed)} HOLD(S): the support robot was left out of the collision "
+                                  "check from there until its next hold")):
         if wrong:
             more = len(wrong) - _OWN_TOOL_BOX_LINES
             full.append("\n  ".join([f"!!! {head}"] + wrong))
@@ -260,6 +266,10 @@ def _collision_warning(process, command) -> tuple:
     if hits:
         fix = ("Solve these bars again with RSIKKeyframe (at a hold or release: the support robot of the held bar), "
                "then export again.")
+        full.append(f"  {fix}")
+        box.append(fix)
+    if unposed:
+        fix = "Solve these holds with RSIKKeyframe (pick another grasp if it finds none), then export again."
         full.append(f"  {fix}")
         box.append(fix)
     return "\n".join(full), "\n\n".join(box)

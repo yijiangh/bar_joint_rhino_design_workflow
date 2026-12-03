@@ -653,7 +653,9 @@ three TCP points per side. Then run AssemblyTool mode twice, once per side.
   for collisions of any robot, as CheckIK does (`ik_check.plan_collisions`; about a minute for 34 bars). The plan checks
   (B) do not look for them. A collision does not stop the export: the final box opens with "DO NOT RUN THIS PLAN: ROBOTS
   COLLIDE" and names each pose and pair, e.g. `B47 hold: robots/alice x robots/cindy/right_ur_arm_wrist_1_link`. Poses
-  that could not be checked are named too. The motions between the poses are not checked here.
+  that could not be checked are named too, and every hold whose support robot has no arm pose ("NO ARM POSE FOR 1
+  HOLD(S)", `B47 held by alice`): from there until its next hold that robot is not in the scene, so nothing can collide
+  with it. The motions between the poses are not checked here.
 - **Range (From .. Until)**: the command first asks which bars to export. Enter, or `All` at any time, exports every
   bar; `FromBar` / `UntilBar` pick a range (click a bar, or type its id `B5` or step number `5`; the scene built up to
   that bar is shown for Accept / Repick; Enter then exports that range). Picker: `core/rhino_export_range.py`; the cut:

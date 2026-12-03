@@ -307,10 +307,22 @@ def missing_keyframes(has_assembly: bool, has_support: bool, hold_robot: str = N
     return out
 
 
+def holds_without_pose(process) -> list:
+    """Every hold whose support robot has no arm pose, e.g. "B47 held by alice", in schedule order.
+
+    ! Such a robot is left out of the scene from that hold on, until a later hold poses it: every check of those steps
+    ! passes as if it were not there.
+    """
+    actions = [process.actions[action_id] for action_id in process.schedule]
+    return [f"{_short(action.bar)} held by {_short(action.robot)}" for action in actions if action.type == "bar_holding"
+            and not any(m.target is not None and (m.target.joints or {}).get(action.robot) for m in action.movements)]
+
+
 def plan_collisions(process, store: dict, log=print) -> tuple:
     """Every pose of the whole process in which a robot collides (RSExportProcess): CheckIK's collision check, alone.
 
-    About 0.4 s per pose. Bars without IK have no pose to check.
+    About 0.4 s per pose. Bars without IK have no pose to check, and a support robot without an arm pose is not in the
+    scene (`holds_without_pose`).
 
     Returns:
         tuple: ``(hits, unchecked, poses)``: one line per colliding pose, e.g. "B47 hold: robots/alice x

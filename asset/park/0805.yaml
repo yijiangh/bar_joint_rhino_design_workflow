@@ -1,0 +1,7 @@
+# Where the robot parks, for the monitor (its Park and Stow buttons) and the simulators (where they start).
+# base: base_footprint in the mocap frame, x and y metres, yaw degrees. In a row along the front of the building
+#   cabinet (data/lab/main.json, front face at y 2.00), facing +y, 15 cm between the stowed robot and the cabinet,
+#   30 cm between neighbouring stowed robots.
+# Arm joints: degrees, shoulder_pan, shoulder_lift, elbow, wrist_1, wrist_2, wrist_3.
+base: {x: 1.7, y: 1.35, yaw: 90.0}
+arm: [89.897, -170.34, 154.985, -169.481, 90.069, 0.0]

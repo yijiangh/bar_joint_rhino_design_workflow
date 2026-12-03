@@ -10,6 +10,7 @@ All distances are in millimetres; all angles are in radians.
 
 from __future__ import annotations
 
+import json
 import os
 import sys
 
@@ -195,15 +196,25 @@ LM_APPROACH_DISTANCE = 30.0  # mm (15 mm until 2026-10-29)
 # (`core.process_builder.Builder.release`, the retreat's lines).
 LM_RETREAT_DISTANCE = 50.0  # mm
 
-# Fixed dual-arm "home" configuration used by Plan M4 (return-to-home after
-# bar placement). Order matches the canonical left-then-right arm joint order
-# (HUSKY_DUAL_UR5e_JOINT_NAMES[0] + [1]): 6 left arm joints, then 6 right.
-HUSKY_DUAL_ARM_HOME_CONF_12 = np.array([
-    -1.381079037103113, -0.08674286382411818, -2.8050931738052864,
-    -1.7444565873683324, 0.23963370629882144, 1.4217452086745808,
-     1.3946926052686688, -3.0267499888085663,  2.8043950421044888,
-    -1.727003294848389, -0.40561451816348215, -1.2402309664671707,
-])
+#: The robots' parked poses, copied from crl-husky's config/robots/<serial>/park.yaml, where the monitor and the
+#: simulators read them. ! Copy them again when crl-husky's files change, so the export and the robots stow alike.
+PARK_DIR = os.path.join(REPO_ROOT, "asset", "park")
+
+
+def park_arms(serial: str) -> dict:
+    """The stowed arm joints in one robot's park.yaml, radians, pan to wrist 3, by its key (arm, left_arm, ...)."""
+    arms = {}
+    with open(os.path.join(PARK_DIR, f"{serial}.yaml"), encoding="utf-8") as f:
+        for line in f:
+            key, _, value = line.partition(":")
+            if key.endswith("arm") and value.strip().startswith("["):  # * flow lists of degrees; no YAML in Rhino
+                arms[key.strip()] = np.radians(json.loads(value)).tolist()
+    return arms
+
+
+# Cindy's (0806) stowed arms, her "home" for Plan M4 (return-to-home after bar placement). Order matches the canonical
+# left-then-right arm joint order (HUSKY_DUAL_UR5e_JOINT_NAMES[0] + [1]): 6 left arm joints, then 6 right.
+HUSKY_DUAL_ARM_HOME_CONF_12 = np.array(park_arms("0806")["left_arm"] + park_arms("0806")["right_arm"])
 
 # The 12-DOF home split into its two 6-DOF arm halves, keeping the authored
 # left-then-right order (first 6 -> left arm, last 6 -> right arm). These feed
@@ -435,9 +446,9 @@ OBSTACLE_TOOL_NAMES = {
 # exactly where the other robot is working.
 SUPPORT_TOOL0_LINK = "ur_arm_tool0"
 
-# The support robots' arm while they drive: the "stow" state of husky.srdf and belle.srdf, pan to wrist 3. The base
-# search for a hold (core.support_base) needs a pose to check the base and its way out with; the process has none.
-SUPPORT_STOW_CONF_6 = [0.0, -0.4589, -2.6826, -1.57079, 1.57, 0.0]
+# The support robots' arm while they drive: Alice's (0804) park.yaml, the same as Belle's (0805). The base search for
+# a hold (core.support_base) needs a pose to check the base and its way out with; the process has none.
+SUPPORT_STOW_CONF_6 = park_arms("0804")["arm"]
 ASSEMBLY_TOOL0_LINKS = {
     "left": "left_ur_arm_tool0",
     "right": "right_ur_arm_tool0",

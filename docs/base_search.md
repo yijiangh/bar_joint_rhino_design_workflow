@@ -183,7 +183,7 @@ A hold's base is found by the same search (`core/support_base.py`, for RSIKKeyfr
 support pass), with these differences:
 
 - **One arm, two targets**: the flange at the grasp and at the approach, so $E$ is the mean of two terms.
-- **Arm at home**: the SRDF's stow pose (`SUPPORT_STOW_CONF_6`). The process has no home for these robots.
+- **Arm at home**: its parked pose from `asset/park/` (`SUPPORT_STOW_CONF_6`), as the monitor stows it. The process has no home for these robots.
 - **The scene while searching** is the moment the gripper closes: Cindy still holds the bar at its assembled pose.
 - **The way out** is also asked where the robot leaves the hold, with what was built meanwhile in place.
 - **Accepting a base**: the arm reaches the grasp and then the approach without a collision, the hold is clear where it

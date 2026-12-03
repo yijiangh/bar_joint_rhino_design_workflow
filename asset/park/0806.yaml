@@ -1,0 +1,11 @@
+# Where the robot parks, for the monitor (its Park and Stow buttons) and the simulators (where they start).
+# base: base_footprint in the mocap frame, x and y metres, yaw degrees. In a row along the front of the building
+#   cabinet (data/lab/main.json, front face at y 2.00), facing +y, 15 cm between the stowed robot and the cabinet,
+#   30 cm between neighbouring stowed robots.
+# Arm joints: degrees, shoulder_pan, shoulder_lift, elbow, wrist_1, wrist_2, wrist_3.
+# right_arm measured on Cindy, as the status panel shows it; left_arm its mirror image, fitted in the URDF. Both
+#   wrist_2 then turned 10 degrees off 0, the wrist's singular pose, toward the wrist branch the Rhino plugin's IK
+#   solves on: it picks the solutions nearest this pose (its copy in asset/park/).
+base: {x: 2.8, y: 1.35, yaw: 90.0}
+left_arm: [-87.5, -2.0, -158.2, -109.5, 9.2, 90.7]
+right_arm: [87.0, -179.8, 159.3, -74.7, -8.1, -90.2]

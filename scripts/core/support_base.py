@@ -2,7 +2,7 @@
 
 RSIKKeyframe's support flow and RSIKKeyframeAll's support pass both solve a hold here (`solve_hold`). The bases come
 from the search Cindy uses (`base_search.proposals`), with one arm and two flange targets (held, approach). Her arm at
-home is the SRDF's stow pose (`config.SUPPORT_STOW_CONF_6`). Rhino-free; needs a lent planner.
+home is its parked pose (`config.SUPPORT_STOW_CONF_6`, from park.yaml). Rhino-free; needs a lent planner.
 
 A base counts when the arm reaches the grasp and the approach there without a collision, and the hold is clear where it
 is let go and at every pose Cindy has while it lasts (`process_planning.hold_collisions`). A base the search proposes

@@ -189,6 +189,10 @@ support pass), with these differences:
 - **Accepting a base**: the arm reaches the grasp and then the approach without a collision, the hold is clear where it
   is let go, and it is clear at every pose Cindy has while it lasts (`process_planning.hold_collisions`). Cindy's later
   bars are usually solved before the hold moves.
+- **Approach and grasp on one IK branch**: the approach is solved from the grasp's pose, but the IK starts again from
+  a random pose when that first try fails and may land on another branch (B39 in `261120_tolerance_autosolve`: the
+  elbow flipped, the pan 120° away). No straight move joins the two, so a base where a joint differs by more than
+  `BASE_NUDGE_MAX_BRANCH_DEG` (45°, whole turns left out) does not count.
 - **No collision move and no margin** here: the first base that works is taken.
 
 **The grasp can be the problem.** It fixes where the gripper is. When the first base fails, the gripper is checked on its

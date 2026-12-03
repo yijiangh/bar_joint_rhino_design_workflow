@@ -182,6 +182,73 @@ def test_keyframe_lifts_move_into_the_window():
     assert np.degrees(joints["right_ur_arm_shoulder_lift_joint"]) == pytest.approx(-107.4)
 
 
+PAN, LIFT, ELBOW, WRIST = (f"left_ur_arm_{joint}_joint" for joint in ("shoulder_pan", "shoulder_lift", "elbow",
+                                                                         "wrist_1"))
+FULL, WINDOW, HALF = (-2 * np.pi, 2 * np.pi), (-1.5 * np.pi, 0.5 * np.pi), (-np.pi, np.pi)
+
+
+def _chain(poses_deg, home_deg, limits):
+    """`chain_joints` in degrees: (the poses, the joints without a common turn)."""
+    from core.process_source import chain_joints
+
+    poses, split = chain_joints([None if pose is None else {n: float(np.radians(v)) for n, v in pose.items()}
+                                 for pose in poses_deg],
+                                {n: float(np.radians(v)) for n, v in home_deg.items()}, limits)
+    return [None if pose is None else {n: float(np.degrees(v)) for n, v in pose.items()} for pose in poses], split
+
+
+def test_a_chain_takes_the_turn_nearest_home():
+    """B165: the right pan at -308° is the pose at +52°, 28° from home instead of 388°; all three poses move alike."""
+    poses, split = _chain([{PAN: -307.9}, {PAN: -300.0}, {PAN: -310.0}], {PAN: 79.9}, {PAN: FULL})
+    assert [pose[PAN] for pose in poses] == pytest.approx([52.1, 60.0, 50.0]) and split == []
+
+
+def test_a_chain_stays_on_one_turn_when_a_pose_alone_would_not():
+    """Home at 0°: 170° is nearest as it is and 190° alone would be -170°, but the three keep one turn."""
+    poses, _split = _chain([{WRIST: 170.0}, {WRIST: 190.0}, {WRIST: 175.0}], {WRIST: 0.0}, {WRIST: FULL})
+    assert [pose[WRIST] for pose in poses] == pytest.approx([170.0, 190.0, 175.0])
+    # * Written a turn apart by the IK (179° then -179°): the same turn again, 2° apart.
+    poses, _split = _chain([{WRIST: 179.0}, {WRIST: -179.0}], {WRIST: 0.0}, {WRIST: FULL})
+    assert poses[1][WRIST] - poses[0][WRIST] == pytest.approx(2.0)
+
+
+def test_a_chain_keeps_to_the_limits_before_home():
+    """Nearest home would leave the limits at one pose: the turn that keeps every pose inside is taken."""
+    limits = {WRIST: (float(np.radians(-240.0)), float(np.radians(240.0)))}
+    poses, split = _chain([{WRIST: 100.0}, {WRIST: 110.0}], {WRIST: -200.0}, limits)
+    assert [pose[WRIST] for pose in poses] == pytest.approx([100.0, 110.0]) and split == []
+    # * The lift's window and the elbow's range are one turn wide: home has no say.
+    poses, split = _chain([{LIFT: -31.7, ELBOW: 100.0}], {LIFT: -300.0, ELBOW: -160.7}, {LIFT: WINDOW, ELBOW: HALF})
+    assert poses[0] == pytest.approx({LIFT: -31.7, ELBOW: 100.0}) and split == []
+
+
+def test_a_chain_across_a_limit_is_named():
+    """No single turn holds a chain that crosses the lift's window: each pose is written inside, and the joint named."""
+    poses, split = _chain([{LIFT: 85.0}, {LIFT: -265.0}], {LIFT: 0.0}, {LIFT: WINDOW})
+    assert [pose[LIFT] for pose in poses] == pytest.approx([85.0, -265.0]) and split == [LIFT]
+
+
+def test_a_chain_leaves_unsolved_poses_and_other_joints():
+    """A pose not solved stays None; a joint that is no arm joint is not touched; values on their turn stay exact."""
+    value = float(np.radians(12.3))
+    from core.process_source import chain_joints
+
+    poses, split = chain_joints([{PAN: value, "gripper": 9.0}, None], {}, {PAN: FULL})
+    assert poses == [{PAN: value, "gripper": 9.0}, None] and split == []
+    assert chain_joints([None, None], {}, {}) == ([None, None], [])
+
+
+def test_branch_step_names_the_joint_that_turns_most():
+    """B39: wrist 3 from -180.5° to +180° is half a degree; the pan's 120° is the step that tells the branches apart."""
+    from core.process_source import branch_step
+
+    approach = {n: float(np.radians(v)) for n, v in {PAN: -32.8, ELBOW: 44.9, WRIST: -180.5}.items()}
+    held = {n: float(np.radians(v)) for n, v in {PAN: -152.8, ELBOW: -41.5, WRIST: 180.0}.items()}
+    name, step = branch_step([approach, None, held])
+    assert name == PAN and np.degrees(step) == pytest.approx(120.0)
+    assert branch_step([approach]) == (None, 0.0)
+
+
 @pytest.mark.parametrize("name, actions", [("YH_ik_test.3dm", 5), ("examples/Example4_two_box.3dm", 45)])
 def test_real_documents_write(name, actions, tmp_path):
     """Real documents (read with rhino3dm) become processes that pass the file checks; bars without tools are named."""

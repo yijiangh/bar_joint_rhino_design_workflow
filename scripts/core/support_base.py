@@ -114,6 +114,12 @@ def _solve_at(planner, state, cell, base_mm, tool0_mm, collisions: bool,
     if approach is None:
         return None, "the grasp works, the approach does not"
     groups = [support_ik.extract_group_config(pose, config.SUPPORT_GROUP, cell) for pose in (held, approach)]
+    # ! The IK starts again from a random pose when its first try fails, and may then land on another branch (B39:
+    #   the elbow flipped, 120° on the pan). No straight move joins the two, so such a base does not count.
+    name, step = process_source.branch_step([dict(zip(g["joint_names"], g["joint_values"])) for g in groups])
+    if step > np.radians(float(config.BASE_NUDGE_MAX_BRANCH_DEG)):
+        return None, (f"the approach is on another IK branch than the grasp ({name} {np.degrees(step):.0f}° apart): "
+                      f"no straight move joins them")
     solved = Solved(np.array(base_mm, dtype=float), held, approach, *groups)
     found = clear(solved) if collisions else []
     return (None, "; ".join(found)) if found else (solved, "")

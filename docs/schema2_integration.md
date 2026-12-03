@@ -78,6 +78,33 @@ exit. The active bar's walkable ground is drawn light grey, any other ground dar
   document's ground. `ik_viz.update_state` then leaves its own copies of them out, so nothing is drawn twice
   (two coplanar surfaces flicker).
 
+## Which whole turn a joint is written on
+
+A joint a whole turn (360°) further gives the same pose. The IK returns each joint on whatever turn its formulas give
+(Cindy's pans down to −353°, Alice's wrist 1 up to +350° in `261120_tolerance_autosolve`), and the way home from
+there is a turn longer than needed. So `process_source.chain_joints` picks the turn where the keyframes become the
+process, for the poses of one robot at one base together: Cindy's approach, assembled and retreat; a support robot's
+approach and held.
+
+1. Each pose takes the turn nearest the pose before it, so no joint jumps a turn along a straight move.
+2. All poses move by the same number of turns: the one nearest home (the summed distance over the poses), among
+   those that keep every pose within `urdf.joint_limits`. Home is `HUSKY_DUAL_ARM_HOME_CONF_12` for Cindy and the
+   stow pose `SUPPORT_STOW_CONF_6` for Alice and Belle.
+
+- A shoulder lift's window (−270° to +90°) and an elbow's range (±180°) are one turn wide: for them the limits decide.
+- ! Only the turn is chosen. The IK branch (elbow on which side, wrist flipped or not) is the solve's choice, by
+  clearance, and stays: an elbow on the other side from home still travels more than 180° home.
+- ! The keyframes in user text keep the values the IK gave them; every build shifts them alike. A process exported
+  before 2026-12-03 has other joint values for the same poses, so its action hashes differ and solutions planned
+  against it show as `SOLUTION STALE`.
+- The export names two things as problems: a joint that no single turn keeps within its limits at every pose (each
+  pose is then written on its own turn), and two poses a straight move joins that are more than
+  `BASE_NUDGE_MAX_BRANCH_DEG` (45°) apart in one joint, which means they are on different IK branches (B39's hold in
+  `261120_tolerance_autosolve`: solve it again).
+
+In that export the largest travel of one joint on the way home goes from 261° (median) and 432° (largest) to 233° and
+270°; what is left is the elbow's branch.
+
 ## Stale IK: the core decides
 
 A keyframe on a bar is a robot base and joints in world values. Nothing moves them when the bar, a connector or a

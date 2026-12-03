@@ -22,7 +22,7 @@ import subprocess
 import tempfile
 from pathlib import Path
 from dataclasses import dataclass, field, replace
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Mapping, Optional, Sequence, Tuple
 
 import numpy as np
 import session_log
@@ -38,9 +38,12 @@ from scaffolding_assembly_core.process.version import writer_info
 from scaffolding_assembly_core.geometry import CylinderShape, Geometry, Pose, TriMesh
 from scaffolding_assembly_core.kinematics import link_pose
 from scaffolding_assembly_core.robot import Tool
-from scaffolding_assembly_core.urdf import UR_JOINT_NAMES, copy_robot, shoulder_lift_in_range, urdf_links
+from scaffolding_assembly_core.urdf import (LIFT_SLACK, UR_JOINT_NAMES, copy_robot, joint_limits,
+                                            shoulder_lift_in_range, ur_joint_index, urdf_links)
 
 REPO = "bar_joint_rhino_design_workflow"
+#: One whole turn of a joint, radians.
+TURN = 2.0 * np.pi
 #: Robot name -> hardware serial. ? Rhino has no source for these; same values as the monitor's config.
 SERIALS = {"Cindy": "0806", "Alice": "0804", "Belle": "0805"}
 #: Tool kinds (format §7). ? Rhino has no source: Cindy's tools are scaffolding_v3, the support gripper a Robotiq.
@@ -89,6 +92,7 @@ def joints_from_groups(groups) -> Optional[Dict[str, float]]:
 
     Each shoulder lift is moved by whole turns into the core's window, -270° to +90° (`urdf.shoulder_lift_in_range`):
     the same pose, but the one the robots can reach, so an export writes no lift outside it (plan check B16).
+    `chain_joints` then picks the turn of every arm joint, for the poses of one bar together.
 
     - ! Moved only here, on the way into the process: the keyframes in user text keep the values IK gave them, and
       every build moves them alike, so an action's hash stays the one its solution was planned against.
@@ -99,6 +103,82 @@ def joints_from_groups(groups) -> Optional[Dict[str, float]]:
     pairs = [(str(n), float(v)) for part in parts for n, v in zip(part["joint_names"], part["joint_values"])]
     names = [name for name, _ in pairs]
     return dict(zip(names, shoulder_lift_in_range(names, [value for _, value in pairs])))
+
+
+def _turns(values: Sequence[float], low: float, high: float, home: float) -> Optional[int]:
+    """How many whole turns to add to every value so they lie nearest `home` and all within the limits; None if none."""
+    least = int(np.ceil((low - LIFT_SLACK - min(values)) / TURN)) if np.isfinite(low) else None
+    most = int(np.floor((high + LIFT_SLACK - max(values)) / TURN)) if np.isfinite(high) else None
+    if least is not None and most is not None and least > most:
+        return None
+    # * The summed distance to home is lowest with the values' median at home and grows on both sides, so the best
+    #   count is next to that point, or the allowed one nearest to it.
+    centre = int(np.round((home - float(np.median(values))) / TURN))
+    allowed = [k for k in (centre - 1, centre, centre + 1, least, most)
+               if k is not None and (least is None or k >= least) and (most is None or k <= most)]
+    return min(allowed, key=lambda k: (sum(abs(value + k * TURN - home) for value in values), abs(k)))
+
+
+def chain_joints(poses: Sequence[Optional[Dict[str, float]]], home: Mapping[str, float],
+                 limits: Mapping[str, Tuple[float, float]]) -> Tuple[List[Optional[Dict[str, float]]], List[str]]:
+    """The poses a robot goes through at one base, every arm joint on one whole turn: the same poses, written alike.
+
+    A joint a whole turn further gives the same pose, so the turn is free to choose. Per arm joint:
+
+    1. Each pose takes the turn nearest the pose before it, so no joint jumps a turn between two poses.
+    2. All poses then move by the same number of turns: the one that brings them nearest `home` (the summed
+       distance over the poses), among those that keep every pose within the joint's limits.
+
+    - A shoulder lift's window is one turn wide and an elbow's range too, so the limits alone decide those.
+    - ! Only the turn is chosen here. Which IK branch a pose is on is the solve's choice and stays.
+    - ! As `joints_from_groups`: applied on the way into the process, the keyframes in user text keep their values.
+
+    Args:
+        poses: Joint maps in the order the robot goes through them (approach, assembled, retreat); None for a pose
+            that is not solved, kept as None.
+        home: Joint name -> the value to be near, radians; 0 for a joint it does not name.
+        limits: Joint name -> (lower, upper), radians (`urdf.joint_limits`); unlimited for a joint it does not name.
+
+    Returns:
+        tuple: (the poses, the joints no single turn keeps within the limits at every pose; those are written with
+            each pose on its own turn).
+    """
+    out = [None if pose is None else dict(pose) for pose in poses]
+    solved = [pose for pose in out if pose]
+    split = []
+    for name in (solved[0] if solved else ()):
+        if ur_joint_index(name) is None or any(name not in pose for pose in solved):
+            continue
+        low, high = limits.get(name, (-np.inf, np.inf))
+        near = float(home.get(name, 0.0))
+        values = [float(solved[0][name])]
+        for pose in solved[1:]:
+            values.append(float(pose[name]) - TURN * float(np.round((float(pose[name]) - values[-1]) / TURN)))
+        turns = _turns(values, low, high, near)
+        if turns is None:
+            split.append(name)
+            alone = [_turns([value], low, high, near) for value in values]
+            values = [value + TURN * (k or 0) for value, k in zip(values, alone)]
+        else:
+            values = [value + TURN * turns for value in values]
+        for pose, value in zip(solved, values):
+            pose[name] = value
+    return out, split
+
+
+def branch_step(poses: Sequence[Optional[Dict[str, float]]]) -> Tuple[Optional[str], float]:
+    """The arm joint that turns most between two poses following each other, and by how much (radians, whole turns
+    left out). A straight move between two poses on different IK branches shows as a large step here."""
+    solved = [pose for pose in poses if pose]
+    worst, step = None, 0.0
+    for before, after in zip(solved, solved[1:]):
+        for name, value in after.items():
+            if name not in before or ur_joint_index(name) is None:
+                continue
+            turned = abs((value - before[name] + np.pi) % TURN - np.pi)
+            if turned > step:
+                worst, step = name, float(turned)
+    return worst, step
 
 
 def bar_pose(frame_mm, length_mm: float) -> Pose:
@@ -278,7 +358,7 @@ class RhinoProcessSource:
                 self.problems.append(f"hold plan: {exc}; no holds exported")
                 hold_plan = {}
         records = {f"bars/{b}": r for b in order if f"bars/{b}" in self.bodies
-                   for r in [self._bar_record(rs, b, bars[b][0], halves)] if r}
+                   for r in [self._bar_record(rs, b, bars[b][0], halves, robots)] if r}
         holds = {f"bars/{b}": h for b in hold_plan if f"bars/{b}" in self.bodies
                  for h in [self._hold_record(rs, b, bars[b][0], hold_plan[b], robots, supported)] if h}
         kinds = {"jointing": "J", "release": "R", "holding": "H", "holding_release": "HR"}
@@ -609,7 +689,7 @@ class RhinoProcessSource:
     # * Keyframe records
 
     @session_log.timed()
-    def _bar_record(self, rs, bar: str, oid, halves) -> Optional[BarRecord]:
+    def _bar_record(self, rs, bar: str, oid, halves, robots) -> Optional[BarRecord]:
         """Cindy's record of one bar: placed tools, the halves they are on, keyframes. None if a tool is missing."""
         from core.rhino_helpers import block_instance_xform_mm
         from core.rhino_tool_place import find_tool_for_joint
@@ -664,13 +744,37 @@ class RhinoProcessSource:
                         (float(v) for v in config.HUSKY_DUAL_ARM_HOME_CONF_12)))
         grounds = tuple(f"ground/{g.strip()}" for g in (rs.GetUserText(oid, config.KEY_BAR_WALKABLE_GROUND_IDS) or
                                                          "").split(",") if f"ground/{g.strip()}" in self.bodies)
+        approach, assembled, retreat_joints = self._on_one_turn(
+            bar, robots[cindy].urdf, [joints_from_groups(keyframes[key]) if solved else None for key in (
+                config.KEY_ASSEMBLY_IK_APPROACH, config.KEY_ASSEMBLY_IK_ASSEMBLED, config.KEY_ASSEMBLY_IK_RETREAT)],
+            home)
         return BarRecord(
             bar=f"bars/{bar}", robot=cindy, tools=tool_ids, tool0=tool0, on=on, insert_direction=insert,
             retreat_direction=retreat, base=pose_from_mm(_json(base_raw)) if _json(base_raw) else None,
-            approach=joints_from_groups(keyframes[config.KEY_ASSEMBLY_IK_APPROACH]) if solved else None,
-            assembled=joints_from_groups(keyframes[config.KEY_ASSEMBLY_IK_ASSEMBLED]) if solved else None,
-            retreat=joints_from_groups(keyframes[config.KEY_ASSEMBLY_IK_RETREAT]) if solved else None,
-            home=home, ground=grounds)
+            approach=approach, assembled=assembled, retreat=retreat_joints, home=home, ground=grounds)
+
+    def _on_one_turn(self, what: str, urdf: Path, poses, home) -> list:
+        """One robot's poses at one base with every arm joint on one whole turn, nearest `home`, within the URDF's
+        limits (`chain_joints`). Reported under `what`: a joint no single turn keeps within its limits, and a step
+        between two poses too large for one IK branch (`config.BASE_NUDGE_MAX_BRANCH_DEG`, the solve's own bound)."""
+        solved = [pose for pose in poses if pose]
+        names = [name for name in (solved[0] if solved else ()) if ur_joint_index(name) is not None]
+        if not names:
+            return list(poses)
+        try:
+            limits = dict(zip(names, zip(*joint_limits(urdf, names))))
+        except KeyError as exc:
+            self.problems.append(f"{what}: the robot has no joint {exc}; its joints are written as solved")
+            return list(poses)
+        poses, split = chain_joints(poses, home, limits)
+        for name in split:
+            self.problems.append(f"{what}: no whole turn keeps {name} within its limits at every pose; each pose is "
+                                 f"written on its own turn")
+        name, step = branch_step(poses)
+        if step > np.radians(float(config.BASE_NUDGE_MAX_BRANCH_DEG)):
+            self.problems.append(f"{what}: {name} turns {np.degrees(step):.0f}° between two poses that a straight "
+                                 f"move joins, so they are on different IK branches; solve it again")
+        return poses
 
     def _ground_insert_direction(self, bar: str, ground_halves) -> Tuple[float, float, float]:
         """A ground bar is inserted straight down onto the ground: against the nearest ground's normal."""
@@ -718,6 +822,9 @@ class RhinoProcessSource:
             self.problems.append(f"hold of {bar}: keyframe solved for {solved_for} but the sequence assigns "
                                  f"{entry['robot_name']}; its base and joints are left open")
             base_raw, approach, held = None, None, None
+        # ? The process has no home for a support robot: its stowed arm is where it comes from and goes back to.
+        stow = {f"ur_arm_{joint}": float(value) for joint, value in zip(UR_JOINT_NAMES, config.SUPPORT_STOW_CONF_6)}
+        approach, held = self._on_one_turn(f"hold of {bar} by {rid}", robots[rid].urdf, [approach, held], stow)
         flange_link = config.SUPPORT_TOOL0_LINK
         tool0 = pose_from_mm(np.asarray(grasp_raw, dtype=float)
                              @ np.asarray(config.BAR_GRASP_TO_TOOL0["Robotiq"], dtype=float))

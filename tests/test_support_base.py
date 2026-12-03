@@ -76,3 +76,17 @@ def test_a_gripper_that_collides_at_the_grasp_ends_the_search(hold):
 def test_esc_stops_before_the_next_base(hold):
     solved, why, tried = hold(mode="optimise", stop=lambda: True)
     assert solved is None and tried == [] and "Esc" in why
+
+
+@pytest.mark.parametrize("approach_pan, counts", [(-140.0, True), (-32.8, False)])
+def test_an_approach_on_another_branch_does_not_count(monkeypatch, approach_pan, counts):
+    """B39: the approach solved with the pan 120° from the grasp (the elbow flipped): no straight move joins them."""
+    from core import support_base, support_ik
+
+    groups = iter([{"joint_names": ["ur_arm_shoulder_pan_joint"], "joint_values": [float(np.radians(value))]}
+                   for value in (-152.8, approach_pan)])
+    monkeypatch.setattr(support_ik, "solve_support_ik", lambda *_, **__: SimpleNamespace())
+    monkeypatch.setattr(support_ik, "extract_group_config", lambda *_: next(groups))
+    solved, why = support_base._solve_at(None, None, None, SEED, np.eye(4), False, clear=None)
+    assert (solved is not None) == counts
+    assert why == "" if counts else "another IK branch" in why and "120°" in why

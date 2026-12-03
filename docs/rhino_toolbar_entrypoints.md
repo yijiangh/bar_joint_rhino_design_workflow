@@ -481,14 +481,14 @@ three TCP points per side. Then run AssemblyTool mode twice, once per side.
   overlaps is skipped: `base frame (seed) skipped: with the arms at home the robot would hit something there.`
   ResolveCollision and CheckIK's tolerance use the same check for every base they try. (The Optimised
   base search still ranks its proposals with its own home clearance, `docs/base_search.md`.)
-- **The solve at each base looks at every IK branch** (`_solve_chain_ranked`; collisions on, ssik backend; also in
-  RSIKKeyframeAll). tamp's own solve committed to the first collision-free approach pair nearest home and let
+- **The solve at each base looks at every IK branch** (`_solve_chain_ranked`, on tamp's `placement.solve.solve_ranked`;
+  collisions on, ssik backend; also in RSIKKeyframeAll). tamp's own solve committed to the first collision-free approach pair nearest home and let
   assembled and retreat each follow it with one branch, so one bad guess declined the base, and every pair it tried
   cost a full compas_fab collision check (about 0.2 s; 6-16 s per base). Now, at each base:
   1. ssik's branches of approach, assembled and retreat (up to 8 per arm each), one chain per approach pair, each
      later pose on the branch nearest the one before (the straight insert and retreat cannot change branch);
   2. every pose of every chain measured with the core's distance check (signed, wrist 1 against its tool included):
-     no compas_fab collision check (`base_nudge.branch_pairs` + `chain_table`);
+     no compas_fab collision check (`base_nudge.chain_table`);
   3. the chain with the largest smallest distance first, followed by Newton's method from ssik's joints onto the
      targets (`base_nudge.ChainProbe`, so the saved joints are exact in PyBullet): it must stay on its branch and keep
      every pair 1 mm apart, else the next chain, up to 6;
@@ -498,9 +498,9 @@ three TCP points per side. Then run AssemblyTool mode twice, once per side.
      clear after 3 tries (`BASE_NUDGE_CLEAR_WITHIN`) is given up. The solve returns the moved base. With
      `BaseSearch = Single` your base is not moved;
   5. kept only when wrist 1 keeps its gap (`_own_tool_check`) and **compas_fab's full collision check** passes on the
-     three poses (`base_nudge.full_check`, tamp's own check, about 0.6 s): the one check of the saved joints with the
+     three poses (`placement.solve.full_check`, tamp's own check, about 0.6 s): the one check of the saved joints with the
      planner's own collision check, so a pose the core and compas_fab would judge differently is never kept.
-  Printed as `chain 1 of 64: 21.4 mm apart along approach, assembled and retreat.`, then for
+  Printed as `chain 1 of 64: 21.4 mm apart along the chain.`, then for
   the move `base moved (2 step(s)): about 2.4 sigma (...)`. A base is declined only when nothing
   passes; an error in the solve fails that base and the search goes on. The search ends early when a tool at its target
   overlaps something, because no base changes that; the box names the pair. **Esc** stops it after the base in progress,
@@ -589,7 +589,7 @@ three TCP points per side. Then run AssemblyTool mode twice, once per side.
 - **Walk-through of the undecided bars.** Bars with nothing to go by are then visited one by one, before the Continue / Flip prompt: each is selected and the viewport zooms onto it, its base is marked in red (dot + heading line) and the other side in grey, and the command line asks **Keep / Flip / KeepRest** (Enter = Keep). Esc stops the walk-through; the bars not reached stay "undecided" in the prompt and the summary. The viewport is put back afterwards.
 - **FlipAll / FlipOne** at the off-ramp prompt move bases to the other side of their bar (FlipOne asks for the bar: click its centre line or tube; only bars with a placed base are pickable). The saved base frame and the L/R tool sides follow the flip; a flip also clears any hand-picked tool side, since it is you re-deciding the approach.
 - **BaseSearch** at the collision-options prompt (one answer for the whole batch, remembered for the session; RSIKKeyframe asks the same question and does the same with it) decides at which bases the arms are tried. **Optimised** (the default, `config.IK_BASE_SEARCH`): up to `IK_BASE_SEARCH_MAX_PROPOSALS` (20) bases from the base search ([base_search.md](base_search.md)), the first one optimised from the placed base; the arms are not tried at the placed base itself. **Single**: only the placed base, as it is: it is not moved. This is how you keep your own base. **Random**: the placed base, then up to `IK_BASE_SAMPLE_MAX_ITER` random bases within `IK_BASE_SAMPLE_RADIUS`, same heading. At each base the IK branch with the most clearance is taken; the base is then moved for it, out of an overlap of up to 30 mm (`BASE_NUDGE_FROM_OVERLAP_M`) and on to where the drive may miss it by more, as ResolveCollision does (not with Single). A base that is still not clear after 3 tries, or holds less than 2 sigma when certified, does not end the search. Every base must have a straight way out: Cindy, arms at home, drives `IK_BASE_SEARCH_DRIVE_MM` (1000 mm) backward or forward without hitting anything; a base without one is skipped (with Single: a warning). The summary lists every bar solved at a base other than the placed one.
-- **Support holds** are solved again after the bars, for every hold whose grasp and base are saved. The saved base is tried first, as it is. When it fails, BaseSearch looks around it ([base_search.md](base_search.md) §6); with **Single** it does not, so a base you placed by hand never moves. A hold must also be clear of Cindy at every pose she has while it lasts. When no base works, the hold's old arm poses are checked: if they still reach and touch nothing, they are kept; if not, they are removed (grasp and base picks stay) and the hold counts as unsolved, so they cannot be exported. The summary names the bar and the reason either way. If the gripper itself collides at the grasp, no base can help and the summary says to pick another grasp. Esc or an error keeps the old pose.
+- **Support holds** are solved again after the bars, for every hold whose grasp and base are saved. The saved base is tried first, as it is. When it fails, BaseSearch looks around it ([base_search.md](base_search.md) §6); with **Single** it does not, so a base you placed by hand never moves. At each base the arm poses come from the code Cindy's do (every IK branch from ssik, the clearest first, every pair 1 mm apart; `chain 1 of 4: ...` lines); the base is not moved for them. Chains more than 10 mm clear are equals, and the one nearest the saved arm pose is taken, so a hold that still works keeps its pose. A hold must also be clear of Cindy at every pose she has while it lasts. When no base works, the hold's old arm poses are checked: if they still reach and touch nothing, they are kept; if not, they are removed (grasp and base picks stay) and the hold counts as unsolved, so they cannot be exported. The summary names the bar and the reason either way. If the gripper itself collides at the grasp, no base can help and the summary says to pick another grasp. Esc or an error keeps the old pose.
 - Bars whose side is still the open-ground guess after the walk-through are flagged **"Side undecided — verify the side"** in the summary popup; bars whose base could not reach its guide line because the ground ran out before the standoff are listed separately. The per-bar diagnosis is printed to the command line.
 - The two preview layers (base guides, base frames) are still cleared on **every** exit path: solved, ESC at any prompt, SaveAndExit, or an exception, so leftovers of an aborted single-bar run never survive a batch. The saved base frames on the bars are untouched.
 
@@ -625,7 +625,8 @@ three TCP points per side. Then run AssemblyTool mode twice, once per side.
   gripper, base pick with the ghost support robot, dual-arm ghost bake)
   moved to `core/support_grasp_pick.py`; keyframe IO lives in
   `core/keyframe_store.py` and release validation in `core/process_planning.py`
-  (`release_check`, `hold_collisions`), the solve in `core/support_base.py`; the hold derivation (which robot
+  (`release_check`, `hold_collisions`), the solve in `core/support_base.py` (the arm poses at a base from tamp's
+  `placement`, as Cindy's; `core/support_ik.py`'s gradient IK only where that cannot run); the hold derivation (which robot
   holds which bar until when) is `core/hold_schedule.py`.
 - Results are written to the split `KEY_SUPPORT_*` user-text keys on the
   held bar (robot name, base frame, grasp frame, approach + held configs) —

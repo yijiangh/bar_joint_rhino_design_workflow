@@ -101,6 +101,8 @@ from core import process_source as _process_source_module
 # command and the headless planner.
 from husky_assembly_tamp.keyframe import dual_arm_ik as _dual_arm_ik_module
 from husky_assembly_tamp.keyframe import ik_keyframe as _ik_keyframe_module
+import husky_assembly_tamp.placement as _placement_module
+from husky_assembly_tamp.placement import solve as placement_solve
 from core.rhino_bar_pick import pick_bar
 # Reload BEFORE the from-import below, not in _reload_runtime_modules().  A
 # `from X import name` resolves against whatever copy of X is already in
@@ -200,7 +202,9 @@ def _reload_runtime_modules():
     process_source = importlib.reload(_process_source_module)
     process_planning = importlib.reload(_process_planning_module)
     process_display = importlib.reload(_process_display_module)
-    # ResolveCollision's base nudge (after base_search and process_planning, which it uses).
+    # The placement code (tamp's, then this repo's side of it, after base_search and process_planning, which it uses).
+    importlib.reload(_placement_module)
+    _placement_module.reload_all()
     global base_nudge
     base_nudge = importlib.reload(_base_nudge_module)
     global ik_json_log, ik_check, base_tolerance
@@ -1672,8 +1676,8 @@ def warn_slow_ik_backend(command):
 def _certify(planner, movements, solved, base_mm, *, parts, robot_id, command="RSIKKeyframe", run=None):
     """Measure and print how far the drive may miss a solved base before its arm poses fail; always, after every solve.
 
-    CheckIK's tolerance (`ik_check.chain_tolerance`, 5 to 10 s), for the chain about to be shown or saved. It only tells:
-    a small margin is a warning, not a refusal.
+    CheckIK's tolerance (`ik_check.chain_tolerance`, 5 to 10 s), for the chain about to be shown or saved. It only
+    tells: a small margin is a warning, not a refusal.
 
     Returns:
         float | None: The margin in sigmas (capped at `base_tolerance.K_MAX`), None when it could not be measured.
@@ -1683,7 +1687,8 @@ def _certify(planner, movements, solved, base_mm, *, parts, robot_id, command="R
         with session_log.step("certify the base"):
             result, sigma, why = ik_check.chain_tolerance(
                 planner, sc.sticky, robot_id, movements, parts.scenes,
-                {role: solved[role].robot_configuration.copy() for role in base_nudge.ROLES}, base_mm, parts.home,
+                {role: base_nudge.joints_of(solved[role].robot_configuration) for role in base_nudge.ROLES}, base_mm,
+                parts.home,
                 log=lambda line: print(f"{command}: {line}"))
     except Exception as exc:  # noqa: BLE001 -- never lose a solved chain to its measurement
         session_log.caught(exc)
@@ -1698,7 +1703,8 @@ def _certify(planner, movements, solved, base_mm, *, parts, robot_id, command="R
 
 
 def _margin_note(sigmas, collisions=True) -> str:
-    """A margin for a preview prompt, e.g. "; margin 0.3 sigma, under 2"; "" with collisions off, where none is measured."""
+    """A margin for a preview prompt, e.g. "; margin 0.3 sigma, under 2"; "" with collisions off, where none is
+    measured."""
     if sigmas is None:
         return "; margin NOT MEASURED (see the command history)" if collisions else ""
     warn = float(config.BASE_TOLERANCE_WARN_SIGMA)
@@ -2520,11 +2526,6 @@ def _short(part):
     return part[len(prefix):] if part.startswith(prefix) else part
 
 
-def _gap_words(distance):
-    """A signed distance (metres, as PyBullet measures it) in words: "3.1 mm deep" or "0.4 mm apart"."""
-    return f"{-1000.0 * distance:.1f} mm deep" if distance < 0.0 else f"{1000.0 * distance:.1f} mm apart"
-
-
 def _pose_word(role):
     """ "M1" -> "approach"."""
     return base_nudge.POSES[role].split(" ")[0]
@@ -2538,7 +2539,8 @@ def _chain_line(chain, band):
         if pair is None or low >= need:
             parts.append(f"{_pose_word(role)} clear")
         else:
-            parts.append(f"{_pose_word(role)} {_gap_words(low)}: {_short(pair[0])} <-> {_short(pair[1])}")
+            gap = placement_solve.gap_words(low)
+            parts.append(f"{_pose_word(role)} {gap}: {_short(pair[0])} <-> {_short(pair[1])}")
     return "; ".join(parts)
 
 
@@ -2550,7 +2552,7 @@ def _chain_tag(chain, band):
     if low >= need:
         return "clear along the chain"
     needs = "" if low < 0.0 else f" (needs {1000.0 * need:.1f})"
-    return f"{_gap_words(low)}{needs} at {_pose_word(nearest[0])}"
+    return f"{placement_solve.gap_words(low)}{needs} at {_pose_word(nearest[0])}"
 
 
 class _BaseStep:
@@ -2569,7 +2571,7 @@ def _cycle_chains(chains, band, pose_of, resolve=None, where="", bases=1):
     The line under each chain gives each pose's nearest pair. Highlights are always cleared on exit.
 
     Args:
-        chains (list): `base_nudge.Chain`s, clearest first.
+        chains (list): tamp's `placement.chain.Chain`s, clearest first.
         band (float): the distances' band, metres (`base_nudge.RANKING_BAND_M`).
         pose_of (callable): (chain, role) -> the state to draw.
         resolve (callable | None): index -> None (back to this chain) or the decided preview to return.
@@ -2658,21 +2660,19 @@ def _cycle_chains(chains, band, pose_of, resolve=None, where="", bases=1):
 
 
 def _nudge_parts(planner, ctx, movements):
-    """What the chain ranking and ResolveCollision share, built once per command: scenes, arm groups, pair test,
-    the home check (`process_planning.home_check`) and the way out (`base_search.drives_out` with it)."""
+    """What the chain ranking and ResolveCollision share, built once per command: scenes, arms, pair test
+    (`base_nudge.arms_of`), the home check (`process_planning.home_check`) and the way out (`base_search.drives_out`
+    with it)."""
     if ctx.parts is None:
         # ? The arms at home where the way home ends, as the execution monitor plans it.
         home = process_planning.home_check(ctx.process, sc.sticky, ctx.bar,
                                            log=lambda line: print(f"RSIKKeyframe: {line}"))
         drive_mm = float(config.IK_BASE_SEARCH_DRIVE_MM)
-        rcell = planner.client.robot_cell
-        groups = dual_arm_ik.resolve_arm_groups(rcell)
-        arms = [list(rcell.get_configurable_joint_names(group)) for group in groups]
         scenes = {role: ctx.process.scene_at(process_planning.movement(
             ctx.process, ctx.bar, *process_planning.KEYFRAME_MOVEMENTS[role])) for role in base_nudge.ROLES}
-        moving = base_nudge.base_groups(ctx.robot_id, rcell.robot_model, arms, movements["M2"].start_state)
+        arms, moving = base_nudge.arms_of(planner, ctx.robot_id, movements["M2"].start_state)
         ctx.parts = SimpleNamespace(
-            groups=groups, scenes=scenes, depends=moving.depends,
+            arms=arms, scenes=scenes, depends=moving.depends,
             band=base_nudge.RANKING_BAND_M, snaps={},  # WalkableGround id -> `_ground_snap`
             home=home, way_out=lambda frame: base_search.drives_out(frame, home, drive_mm),
             home_distances=process_planning.home_distances(ctx.process, sc.sticky, ctx.bar, base_nudge.MARGIN_BAND_M,
@@ -2714,15 +2714,16 @@ def _margin_words(margin):
 
 
 def _move_base(probe, parts, command, label, *, clear_within=None, esc=True, draw=False):
-    """Move the base of a chain out of its overlaps and on to where the drive may miss it by more: the one nudge, of the
-    solve, ResolveCollision and Optimize.
+    """Move the base of a chain out of its overlaps and on to where the drive may miss it by more: the one nudge, of
+    the solve, ResolveCollision and Optimize.
 
-    `base_tolerance.raise_margin` on the limits of the chain (`ChainProbe.limits`), up to
-    ``config.BASE_NUDGE_MARGIN_SIGMA``, within the probe's bounds, on the ground, with the arms at home clear, and with a
-    straight way out where the start has one. The estimate only steers; `_certify` measures the base that is kept.
+    tamp's `placement.solve.move_base`: the limits of the chain (`ChainProbe.limits`) pushed away, up to
+    ``config.BASE_NUDGE_MARGIN_SIGMA``, within the probe's bounds, on the ground, with the arms at home clear, and with
+    a straight way out where the start has one. The estimate only steers; `_certify` measures the base that is kept.
 
     Args:
         probe: A bounded `base_nudge.ChainProbe` (`_probe_for`) at the base to start from.
+        parts: `_nudge_parts`.
         command, label: For the printed lines and the session log.
         clear_within: As `raise_margin`: the solve gives a hopeless base up early; None goes on as long as it helps.
         esc: Esc stops it and keeps the base reached so far. False inside the solve: an Esc there is left for the caller
@@ -2730,8 +2731,8 @@ def _move_base(probe, parts, command, label, *, clear_within=None, esc=True, dra
         draw: Draw the pose that sets the margin after each step.
 
     Returns:
-        tuple: (the base frame reached (4, 4) mm, its `base_nudge.Trial`, the `base_tolerance.Margin`). The trial is None
-        when the chain is not clear there; the margin is None when the base cannot be moved from the start.
+        placement_solve.Moved: The base frame reached (4, 4) mm, its trial (None when the chain is not clear there),
+        the `base_tolerance.Margin` (None when the base cannot be moved from the start) and the kept steps.
     """
     aim, need = float(config.BASE_NUDGE_MARGIN_SIGMA), float(config.BASE_NUDGE_CLEARANCE_M)
     start = probe.seed_mm
@@ -2740,14 +2741,12 @@ def _move_base(probe, parts, command, label, *, clear_within=None, esc=True, dra
     allowed = parts.way_out if parts.way_out(start) else (lambda _frame: True)
     painted = []
 
-    def trial_at(frame):
-        return probe(base_nudge.nudge_of(start, frame, probe.centre_mm, probe.rho_m))
-
     def on_step(steps, frame, margin):
         """One line per kept step; draw the pose that sets the margin, its overlaps red."""
-        print(f"{command}: step {steps}: {_margin_words(margin)}; base {_move_words(start, frame, _turn_deg(start, frame))}")
+        print(f"{command}: step {steps}: {_margin_words(margin)}; "
+              f"base {_move_words(start, frame, _turn_deg(start, frame))}")
         if draw and margin.key[0] in base_nudge.ROLES:
-            role, trial = margin.key[0], trial_at(frame)
+            role, trial = margin.key[0], probe.at([frame])[0]
             ids = base_nudge.overlap_parts(trial.distances, role)
             _draw_with_red(trial.data.states[role],
                            ik_viz.objects_of(ids, _PREVIEW["layer"], ik_viz.MESH_MODE_COLLISION),
@@ -2757,21 +2756,17 @@ def _move_base(probe, parts, command, label, *, clear_within=None, esc=True, dra
         escape_pressed()  # forget an Esc pressed before
     try:
         with session_log.step("move the base", label):
-            raised = base_tolerance.raise_margin(
-                start, lambda frames: probe.limits(frames, need, parts.home_distances), allowed, aim=aim,
-                sigma=(forward_mm, sideways_mm, float(np.radians(turn_deg))), far=probe.band - need,
+            moved = placement_solve.move_base(
+                probe, need=need, home=parts.home_distances, allowed=allowed, aim=aim,
+                sigma=(forward_mm, sideways_mm, float(np.radians(turn_deg))),
                 max_steps=int(config.BASE_NUDGE_MAX_STEPS), clear_within=clear_within,
                 stop=escape_pressed if esc else (lambda: False), on_step=on_step)
     finally:
         _revert_red_highlight(painted)
-    if raised is None:
-        return start, None, None
-    print(f"{command}: base {'moved' if raised.steps else 'not moved'} ({raised.steps} step(s)): "
-          f"{_margin_words(raised.margin)}.")
-    trial = trial_at(raised.frame) if raised.margin.k >= 0.0 else None
-    if trial is not None and (not trial.allowed or trial.lowest(probe.band) < need):
-        trial = None
-    return raised.frame, trial, raised.margin
+    if moved.margin is not None:
+        print(f"{command}: base {'moved' if moved.steps else 'not moved'} ({moved.steps} step(s)): "
+              f"{_margin_words(moved.margin)}.")
+    return moved
 
 
 def _resolve_collision(planner, movements, seed_mm, chain, index, count, ctx):
@@ -2779,9 +2774,9 @@ def _resolve_collision(planner, movements, seed_mm, chain, index, count, ctx):
     preview.
 
     A chain clear at this base is not moved. The poses are the probe's own at the final base (Newton's method from the
-    chain's joints), kept after the wrist 1 check (`_own_tool_check`) and compas_fab's full collision check
-    (`base_nudge.full_check`), as the solve's. Nothing is written here: the preview's Accept, back in `_main`, writes the
-    base and the keyframes.
+    chain's joints), kept after the wrist 1 check (`_own_tool_check`) and compas_fab's full collision check (tamp's
+    `placement.solve.full_check`), as the solve's. Nothing is written here: the preview's Accept, back in `_main`,
+    writes the base and the keyframes.
 
     Returns:
         None (back to the chains, the user's base unchanged), or (action, solved, base) once the user decided in
@@ -2801,17 +2796,17 @@ def _resolve_collision(planner, movements, seed_mm, chain, index, count, ctx):
             trial = None
     else:
         print(f"{command}: {label}, {_chain_tag(chain, band)} along the chain; moving the base up to "
-              f"{float(config.BASE_NUDGE_MAX_MM):.0f} mm / {float(config.BASE_NUDGE_MAX_DEG):.0f} deg. Press Esc to stop "
-              "after the step in progress.")
-        frame, trial, margin = _move_base(probe, parts, command, label, draw=True)
+              f"{float(config.BASE_NUDGE_MAX_MM):.0f} mm / {float(config.BASE_NUDGE_MAX_DEG):.0f} deg. Press Esc to "
+              "stop after the step in progress.")
+        frame, trial, margin, _steps = _move_base(probe, parts, command, label, draw=True)
     if trial is None:
         if margin is None:
             first = probe(np.zeros(3))
             text = base_nudge.MESSAGES.get(first.why, base_nudge.MESSAGES["branch"]).format(
                 detail=first.detail or "the arms' configuration")
         else:
-            text = (f"Moving the base does not clear this chain: {_margin_words(margin)}.\n\nTry another chain (this was "
-                    f"{label}), or another base.")
+            text = (f"Moving the base does not clear this chain: {_margin_words(margin)}.\n\nTry another chain (this "
+                    f"was {label}), or another base.")
         print(f"{command}: " + " ".join(text.split()))
         rs.MessageBox(text, 0, "RSIKKeyframe")
         print(back)
@@ -2821,7 +2816,7 @@ def _resolve_collision(planner, movements, seed_mm, chain, index, count, ctx):
     solved = trial.data.states
     with session_log.step("ResolveCollision checks", label):
         gaps = _own_tool_check("RSIKKeyframe", ctx.scene, ctx.robot_id, solved)
-        role, why = ("", "") if gaps is None or gaps else base_nudge.full_check(planner, solved)
+        role, why = ("", "") if gaps is None or gaps else placement_solve.full_check(planner, solved)
     if gaps is None or gaps or role:
         text = ("wrist 1 comes too close to its tool there" if gaps is None or gaps else
                 f"compas_fab's collision check fails at {base_nudge.POSES[role]} ({why})")
@@ -2856,47 +2851,33 @@ def _probe_for(planner, movements, chain, base_mm, parts, robot_id, *, bounded=F
     """A `base_nudge.ChainProbe` that follows `chain` from `base_mm` (Newton's method from its ssik joints).
 
     Args:
+        chain: A `Chain` at `base_mm`.
+        parts: `_nudge_parts`.
         bounded: As ResolveCollision: the walkable ground, the home check and ``config.BASE_NUDGE_MAX_MM`` /
             ``_MAX_DEG``. False: none of them, for the solve at one fixed base (which never checked them either).
         brep_id: The WalkableGround the base stands on (bounded only), or None to look it up.
     """
+    bounds = {}
     if bounded:
+        bounds = dict(home_check=parts.home, max_mm=float(config.BASE_NUDGE_MAX_MM),
+                      max_deg=float(config.BASE_NUDGE_MAX_DEG))
         ground = _resolve_sampling_brep_for_base(base_mm, brep_id)
-        if ground is not None and str(ground) not in parts.snaps:
-            parts.snaps[str(ground)] = _ground_snap(ground)
-        snap = parts.snaps[str(ground)] if ground is not None else \
-            (lambda point: (np.asarray(point, dtype=float), None))
-        home = parts.home
-        max_mm, max_deg = float(config.BASE_NUDGE_MAX_MM), float(config.BASE_NUDGE_MAX_DEG)
-    else:
-        snap = lambda point: (np.asarray(point, dtype=float), None)  # noqa: E731
-        home = lambda frame: float("nan")  # noqa: E731
-        max_mm = max_deg = np.inf
+        if ground is not None:  # ? no ground under the base: no ground check
+            if str(ground) not in parts.snaps:
+                parts.snaps[str(ground)] = _ground_snap(ground)
+            bounds["snap"] = parts.snaps[str(ground)]
     return base_nudge.ChainProbe(
-        planner, sc.sticky, robot_id, movements, parts.scenes, chain, base_mm, snap=snap, home_check=home,
-        depends=parts.depends, groups=parts.groups, band=parts.band, max_mm=max_mm, max_deg=max_deg,
-        branch_deg=float(config.BASE_NUDGE_MAX_BRANCH_DEG), log=lambda line: print(f"{command}: {line}"))
-
-
-#: How many chains the ranked solve follows at one base, most clearance first, before it declines the base.
-_RANKED_TRIES = 6
-
-
-def _chain_at(trial):
-    """The chain as a probe followed it at a trial's base: its joints the followed ones, its distances the trial's.
-
-    So a probe started from that base (`_move_base`) begins on exactly the joints that were checked.
-    """
-    return base_nudge.Chain({role: trial.data.states[role].robot_configuration.copy() for role in base_nudge.ROLES},
-                            dict(trial.distances))
+        planner, sc.sticky, robot_id, movements, parts.scenes, chain, base_mm, arms=parts.arms, depends=parts.depends,
+        band=parts.band, log=lambda line: print(f"{command}: {line}"), **bounds)
 
 
 def _solve_chain_ranked(planner, movements, base_mm, *, process, bar, robot_id, scene, brep_id=None,
                         command="RSIKKeyframe", shared=None, cache=None, move=True):
     """The chain solve at one base, every IK branch looked at; in place of tamp's greedy `solve_keyframe_chain`.
 
-    tamp's solve commits to the first collision-free approach pair nearest home and lets assembled and retreat each
-    follow it with one branch, so one bad guess declines the base. Here (collisions on, ssik backend):
+    That solve commits to the first collision-free approach pair nearest home and lets assembled and retreat each
+    follow it with one branch, so one bad guess declines the base. Here (collisions on, ssik backend), in the order of
+    tamp's `placement.solve.solve_ranked`:
 
     1. Every chain at the base (`base_nudge.chain_table`): ssik's branches of approach, assembled and retreat, one
        chain per approach pair, each later pose on the branch nearest the one before (the straight insert and retreat
@@ -2905,19 +2886,21 @@ def _solve_chain_ranked(planner, movements, base_mm, *, process, bar, robot_id, 
     2. Best first, by the smallest distance along the chain: followed by Newton's method from ssik's joints onto the
        targets (`base_nudge.ChainProbe` at this base), so the saved joints are exact in PyBullet. It must stay on its
        branch and keep every pair ``config.BASE_NUDGE_CLEARANCE_M`` apart: the one rule of the solve, ResolveCollision
-       and CheckIK's tolerance. Up to `_RANKED_TRIES` chains.
-    3. The base moves for that chain (`_move_base`; not with `move` off, the user's own base): out of an overlap of up to
-       ``config.BASE_NUDGE_FROM_OVERLAP_M`` when no chain is clear, and on to a larger margin, within
-       ``config.BASE_NUDGE_MAX_MM`` / ``_MAX_DEG`` and on the ground, with the arms at home clear. A base not clear after
-       ``config.BASE_NUDGE_CLEAR_WITHIN`` tries is given up.
+       and CheckIK's tolerance. Up to `placement_solve.RANKED_TRIES` chains.
+    3. The base moves for that chain (`_move_base`; not with `move` off, the user's own base): out of an overlap of up
+       to ``config.BASE_NUDGE_FROM_OVERLAP_M`` when no chain is clear, and on to a larger margin, within
+       ``config.BASE_NUDGE_MAX_MM`` / ``_MAX_DEG`` and on the ground, with the arms at home clear. A base not clear
+       after ``config.BASE_NUDGE_CLEAR_WITHIN`` tries is given up.
     4. Kept only after wrist 1 keeps ``config.OWN_TOOL_MIN_GAP_M`` from its tool (`_own_tool_check`) and compas_fab's
-       full collision check passes (`base_nudge.full_check`); else the chain at the unmoved base, then the next chain.
+       full collision check passes (`placement_solve.full_check`); else the chain at the unmoved base, then the next
+       chain.
 
     Returns:
         tuple: (solved {"M1", "M2", "M3"} states, their base frame (4, 4) mm, "") on success, else (None, `base_mm`,
         why): "tight" (a chain held but wrist 1 came too close), "refused" (a clear chain could not be followed, or
-        compas_fab's check failed it), "close" (no chain keeps the clearance, nor reached it by moving), "collides", "reach" (no chain: an arm cannot reach a target, or no approach branch carries through)
-        or "fixed" (a tool at its target overlaps something).
+        compas_fab's check failed it), "close" (no chain keeps the clearance, nor reached it by moving), "collides",
+        "reach" (no chain: an arm cannot reach a target, or no approach branch carries through) or "fixed" (a tool at
+        its target overlaps something).
 
     `shared` is the base search's ``SimpleNamespace(parts, process, bar, robot_id)``, so `_nudge_parts` is built once
     per search; None builds it here. `cache` (InspectCandidates' ``ctx.cache``) gets this base's chains, clearest
@@ -2928,81 +2911,44 @@ def _solve_chain_ranked(planner, movements, base_mm, *, process, bar, robot_id, 
     parts = _nudge_parts(planner, shared, movements)
     band, need = parts.band, float(config.BASE_NUDGE_CLEARANCE_M)
     with session_log.step("rank chains", bar):
-        table = base_nudge.chain_table(planner, sc.sticky, robot_id, movements, parts.scenes, base_mm,
-                                       parts.depends, band, parts.groups,
-                                       log=lambda line: print(f"{command}: {line}"))
-    chains = sorted(table.chains, key=lambda chain: -chain.lowest(band))
+        table = base_nudge.chain_table(planner, sc.sticky, robot_id, movements, parts.scenes, base_mm, arms=parts.arms,
+                                       depends=parts.depends, band=band, log=lambda line: print(f"{command}: {line}"))
     if cache is not None:
-        cache[base_mm.tobytes()] = (chains, table.fixed)
-    if table.fixed:
-        print(f"{command}: [x] {_fixed_words(table.fixed)} overlap with the tools at their targets: no IK branch or base changes that.")
-        return None, base_mm, "fixed"
-    if not chains:
-        print(f"{command}: [x] no chain of IK branches here: an arm cannot reach a target, or no approach branch "
-              "carries through assembled and retreat.")
-        return None, base_mm, "reach"
-    tight = refused = False
+        cache[base_mm.tobytes()] = (sorted(table.chains, key=lambda chain: -chain.lowest(band)), table.fixed)
 
-    def kept(states, rank) -> bool:
+    def keep(trial, rank) -> str:
         """The last two checks of a chain's poses: wrist 1 against its tool, and compas_fab's full check."""
-        nonlocal tight, refused
-        gaps = _own_tool_check(command, scene, robot_id, states)
+        gaps = _own_tool_check(command, scene, robot_id, trial.data.states)
         if gaps is None or gaps:
-            tight = True
             print(f"{command}: chain {rank}: wrist 1 too close to its tool.")
-            return False
-        role, why = base_nudge.full_check(planner, states)
+            return "tight"
+        role, why = placement_solve.full_check(planner, trial.data.states)
         if role:
-            refused = True
             print(f"{command}: chain {rank}: compas_fab's collision check fails at {base_nudge.POSES[role]} ({why}).")
-            return False
-        return True
+            return "refused"
+        return ""
 
-    overlap = float(config.BASE_NUDGE_FROM_OVERLAP_M) if move else 0.0
-    for rank, chain in enumerate(chains[:_RANKED_TRIES], start=1):
-        low = chain.lowest(band)
-        if low < -overlap:
-            role, a, b = chain.nearest()
-            print(f"{command}: [x] every remaining chain of IK branches overlaps something; the best is "
-                  f"{_gap_words(low)} ({_short(a)} <-> {_short(b)}, {base_nudge.POSES[role]}).")
-            break
-        here = None
-        if low >= 0.0:
-            with session_log.step("follow chain", str(rank)):
-                here = _probe_for(planner, movements, chain, base_mm, parts, robot_id, command=command)(np.zeros(3))
-            if not here.allowed:
-                refused = refused or low >= need
-                print(f"{command}: chain {rank} ({_gap_words(low)}): {here.detail or here.why}; trying the next.")
-                continue
-            chain = _chain_at(here)
-        clear = here is not None and here.lowest(band) >= need
-        print(f"{command}: chain {rank} of {len(chains)}: {_gap_words(low if here is None else here.lowest(band))} along "
-              "approach, assembled and retreat.")
-        found = [(here, base_mm)] if clear else []
-        if move:
-            try:
-                probe = _probe_for(planner, movements, chain, base_mm, parts, robot_id, bounded=True, brep_id=brep_id,
-                                   command=command)
-                frame, trial, _margin = _move_base(probe, parts, command, bar, esc=False,
-                                                   clear_within=int(config.BASE_NUDGE_CLEAR_WITHIN))
-                if trial is not None:
-                    found.insert(0, (trial, frame))
-            except Exception as exc:  # noqa: BLE001 -- never lose a clear chain to the move
-                if not clear:
-                    raise
-                session_log.caught(exc)
-                print(f"{command}: the base could not be moved ({type(exc).__name__}: {exc}); it stays.")
-        for trial, frame in found:
-            if kept(trial.data.states, rank):
-                return trial.data.states, frame, ""
-        if low < need:
-            break  # ? the clearest chain that is not clear got its move; the later ones are closer still
-    best = chains[0].lowest(band)
-    return None, base_mm, "tight" if tight else "refused" if refused else "close" if best >= 0.0 else "collides"
+    def follow(chain):
+        with session_log.step("follow chain", bar):
+            return _probe_for(planner, movements, chain, base_mm, parts, robot_id, command=command)(np.zeros(3))
+
+    def moved(chain):
+        probe = _probe_for(planner, movements, chain, base_mm, parts, robot_id, bounded=True, brep_id=brep_id,
+                           command=command)
+        return _move_base(probe, parts, command, bar, esc=False, clear_within=int(config.BASE_NUDGE_CLEAR_WITHIN))
+
+    found = placement_solve.solve_ranked(
+        table, base_mm, need=need, band=band, follow=follow, keep=keep, move=moved if move else None,
+        overlap=float(config.BASE_NUDGE_FROM_OVERLAP_M), short=_short, names=base_nudge.POSES,
+        caught=session_log.caught, log=lambda line: print(f"{command}: {line}"))
+    if found.trial is None:
+        return None, base_mm, found.why
+    return found.trial.data.states, found.frame, ""
 
 
 def _optimize(planner, movements, solved, base_mm, sigmas, *, process, bar, robot_id, scene, brep_id):
-    """Optimize in the preview: solve again at the base on screen, every IK branch, the base moved (`_solve_chain_ranked`).
+    """Optimize in the preview: solve again at the base on screen, every IK branch, the base moved
+    (`_solve_chain_ranked`).
 
     Args:
         sigmas (float | None): the certified margin of the chain on screen.
@@ -3063,8 +3009,8 @@ def _inspect_ssik_candidates(planner, movements, base_frame_mm, mesh_mode, ctx, 
             try:
                 with session_log.step("InspectCandidates: rank chains", ctx.bar):
                     table = base_nudge.chain_table(
-                        planner, sc.sticky, ctx.robot_id, movements, parts.scenes, frame,
-                        parts.depends, parts.band, parts.groups, log=lambda line: print(f"RSIKKeyframe: {line}"))
+                        planner, sc.sticky, ctx.robot_id, movements, parts.scenes, frame, arms=parts.arms,
+                        depends=parts.depends, band=parts.band, log=lambda line: print(f"RSIKKeyframe: {line}"))
             except Exception as exc:  # noqa: BLE001 -- this base cannot be shown; the others can
                 session_log.caught(exc)
                 print(f"RSIKKeyframe: the chains at this base could not be measured ({type(exc).__name__}: {exc}).")
@@ -3117,7 +3063,7 @@ def _inspect_ssik_candidates(planner, movements, base_frame_mm, mesh_mode, ctx, 
                     return _resolve_collision(planner, movements, frame, chains[index], index, len(chains), ctx)
 
             def pose_of(chain, pose, frame=frame):
-                return base_nudge.chain_state(movements, chain, pose, frame)
+                return base_nudge.pose_state(movements[pose], chain.joints[pose], frame)
 
             outcome = _cycle_chains(chains, parts.band, pose_of, resolve, where=f"base {which + 1}/{count}: {label}",
                                     bases=count)
@@ -3233,7 +3179,9 @@ def _inspect_support_candidates(sr_planner, sr_view, template_state, base_frame_
     then approach), enumerates every REACHABLE solution for it (colliding
     ones included — see
     ``support_ik.enumerate_support_ik_candidates``) and lets the user
-    step through them with the offenders highlighted. An empty candidate list
+    step through them with the offenders highlighted. ? By the gradient IK,
+    not the chains the solve ranks (``support_base._solve_ranked``): it shows
+    what is in the way of a target, not why a chain was refused. An empty candidate list
     is itself the answer: the target is unreachable from this base, which is a
     base-placement / grasp problem rather than a collision one.
 
@@ -3263,9 +3211,12 @@ def _inspect_support_candidates(sr_planner, sr_view, template_state, base_frame_
         )
         if approach_state is not None:
             rs.MessageBox(
-                "Both targets solved on this re-run, so there are no failing "
-                "candidates to inspect. (Gradient IK is non-deterministic -- try "
-                "the solve again.)",
+                "The gradient IK finds a collision-free arm pose for the grasp and for the "
+                "approach at this base, so there are no failing candidates to show.\n\n"
+                "The solve asks more of a base: the two poses on one IK branch, every pair "
+                f"{1000.0 * float(config.BASE_NUDGE_CLEARANCE_M):.0f} mm apart, the hold clear where it "
+                "is let go and at every pose Cindy has while it lasts. The command line says which "
+                "of these failed.",
                 0, "RSIKKeyframe",
             )
             return
@@ -3303,6 +3254,9 @@ def _inspect_support_candidates(sr_planner, sr_view, template_state, base_frame_
 def _solve_support_hold(process, bar, planner, template_state, cell, seed_base_frame_mm, tool0_mm, brep_id, *,
                         collisions, base_search_mode, viz):
     """`support_base.solve_hold` on the picked ground, with the ghost robot and a marker at every base it tries.
+
+    At each base the arm poses come from tamp's placement code, as Cindy's (every IK branch, the clearest first); the
+    base is not moved for them.
 
     Returns:
         tuple: (support_base.Solved, "") or (None, why not).

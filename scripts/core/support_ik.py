@@ -1,4 +1,9 @@
-"""IK for a support robot's single arm, on any compas_fab planner: in Rhino, a mirror's lent planner.
+"""compas_fab's gradient IK for a support robot's single arm, on any compas_fab planner: in Rhino, a mirror's lent
+planner.
+
+A hold's arm poses come from tamp's placement code (`support_base._solve_ranked`: every IK branch from ssik, as
+Cindy's). This is what solves them where that cannot run (collisions off, another IK backend, an ssik solver that does
+not fit the robot's URDF), and what RSIKKeyframe's InspectCandidates shows of a failed target.
 
 The planner's cell and the template state come from the core (`process_planning.hold_solve_state`); nothing here
 builds a cell. The arm group is `config.SUPPORT_GROUP`. Frames come in as 4x4 world matrices in mm.
@@ -40,7 +45,7 @@ def _target(tool0_world_mm, tolerance_position, tolerance_orientation):
 @session_log.timed()
 def solve_support_ik(planner, template_state, base_frame_world_mm, tool0_world_mm, *, check_collision: bool = True,
                      max_results: int = None, max_descend_iterations: int = None, tolerance_position: float = None,
-                     tolerance_orientation: float = None, verbose_pairs: bool = False):
+                     tolerance_orientation: float = None):
     """Solve the support arm's IK at one base for one flange target.
 
     Args:
@@ -50,7 +55,6 @@ def solve_support_ik(planner, template_state, base_frame_world_mm, tool0_world_m
         tool0_world_mm: 4x4 flange target, world mm.
         check_collision: Check collisions during the descent.
         max_results, max_descend_iterations, tolerance_position, tolerance_orientation: IK options; `config` defaults.
-        verbose_pairs: Print the collision-pair summary of the result.
 
     Returns:
         RobotCellState | None: The solved state, or None when IK failed.
@@ -72,9 +76,6 @@ def solve_support_ik(planner, template_state, base_frame_world_mm, tool0_world_m
         print(f"IK returned no solution for group '{config.SUPPORT_GROUP}'.")
         return None
     state.robot_configuration.merge(cfg)
-    if verbose_pairs:
-        from husky_assembly_tamp.keyframe.dual_arm_ik import summarize_check_collision
-        print(summarize_check_collision(planner, state))
     return state
 
 

@@ -4,10 +4,17 @@ RSIKKeyframe's support flow and RSIKKeyframeAll's support pass both solve a hold
 from the search Cindy uses (`base_search.proposals`), with one arm and two flange targets (held, approach). Her arm at
 home is the SRDF's stow pose (`config.SUPPORT_STOW_CONF_6`). Rhino-free; needs a lent planner.
 
-A base counts when the arm reaches the grasp and the approach there without a collision, and the hold is clear where it
-is let go and at every pose Cindy has while it lasts (`process_planning.hold_collisions`). A base the search proposes
-must also have a straight way out, both when the robot arrives and when it leaves. The picked or saved base is always
-tried first, as it is, and a missing way out is only printed there; with ``"single"`` it is the only one.
+A base counts when the arm reaches the grasp and the approach there on one IK branch, every pair of parts the base can
+change at least `config.BASE_NUDGE_CLEARANCE_M` apart, and the hold is clear where it is let go and at every pose Cindy
+has while it lasts (`process_planning.hold_collisions`). A base the search proposes must also have a straight way out,
+both when the robot arrives and when it leaves. The picked or saved base is always tried first, as it is, and a missing
+way out is only printed there; with ``"single"`` it is the only one.
+
+The arm poses at a base come from the code Cindy's do (`husky_assembly_tamp.placement`, here with one arm and the poses
+`ROLES`): every chain of IK branches from ssik, the clearest first, followed by Newton's method, kept after the last
+checks (`_solve_ranked`). The base is not moved for the chain: the search around it is this module's. Where that cannot
+run (collisions off, tamp's IK backend not ssik, or an ssik solver that does not fit the robot's URDF), they come from
+compas_fab's gradient IK (`_solve_at`).
 
 The grasp fixes where the gripper is. When the first base fails, the gripper is checked on its own: if it hits something
 there (B47: Cindy's wrist), no base can work and the search ends with that reason.
@@ -26,6 +33,19 @@ from core import base_region, base_search, config, keyframe_store, process_plann
 
 #: `store` key of the support arms' `base_region.wrist_reach`: it takes about a second to find.
 REACH_KEY = "bar_joint:support_wrist_reach"
+#: A hold's two poses, the grasp first: its IK branch fixes the approach's. And their words in a line.
+ROLES = ("held", "approach")
+POSES = {"held": "the grasp", "approach": "the approach"}
+#: Where an overlap no base changes is (`ChainTable.fixed`), as `process_planning.hold_grasp_collisions` words it.
+FIXED_AT = {"held": "where it grips", "approach": "at its approach"}
+#: Distances are listed up to this while ranking the chains at a base, metres; chains clearer than this tie, and the one
+#: nearest the saved pose goes first (`Placement.near`). ? Cindy's 68 mm would rank a hold's chains by chance: the UR's
+#: base and upper arm are 15.2 to 15.4 mm apart at every pose (measured on the six holds of 261120_tolerance_autosolve),
+#: so that pair would be the smallest distance of every clear chain.
+RANKING_BAND_M = 0.010
+#: ssik's answer may leave the flange this far from its target on the robot's URDF, metres and radians. Farther: the
+#: solver was built from another URDF (ssik's are built from one calibrated URDF each).
+SSIK_FIT = 1.0e-4
 
 
 class Solved(NamedTuple):
@@ -36,6 +56,30 @@ class Solved(NamedTuple):
     approach_state: object
     held: dict
     approach: dict
+
+
+class Placement(NamedTuple):
+    """What the ranked solve of one hold needs (`placement`).
+
+    Attributes:
+        arm: The support arm (tamp's `placement.arms.Arm`).
+        targets: Role -> {"arm": the flange's world frame, a compas `Frame` in metres}.
+        flanges: Role -> the same as (4, 4) matrices, metres.
+        worlds: Role -> the world the pose is measured in (`process_planning.PoseWorld`); one for both, the hold's
+            solve scene.
+        depends: (part, part) -> does the base change their distance? (`BaseGroups.depends`)
+        short: A part id without the robot's prefix, for the lines.
+        near: The arm's six joints that chains of equal clearance are ranked by, nearest first: the hold's saved pose,
+            so a hold that still works keeps its arm pose; none saved: the stow pose.
+    """
+
+    arm: object
+    targets: dict
+    flanges: dict
+    worlds: dict
+    depends: Callable
+    short: Callable
+    near: Tuple[float, ...]
 
 
 def _ground():
@@ -102,9 +146,148 @@ def attempts(mode: str, seed_mm, searched: Callable, soups) -> Iterator[Tuple[st
             yield f"sample {number}", frame
 
 
+def placement(process, store: dict, bar: str, planner, state, tool0_mm, log=print) -> Optional[Placement]:
+    """A hold as tamp's placement code takes it; None, with a line why, where that code cannot run.
+
+    Args:
+        process, store, bar, planner, state, tool0_mm: As `solve_hold`.
+    """
+    from husky_assembly_tamp.keyframe import config as tamp  # noqa: PLC0415
+    from husky_assembly_tamp.placement import arms  # noqa: PLC0415
+    from scaffolding_assembly_core.mirrors.compas import frame_from_pose  # noqa: PLC0415
+
+    robot_id = process.actions[f"{process_planning.short(bar)}_H"].robot
+    name = robot_id.split("/", 1)[1]
+    if tamp.IK_BACKEND != "ssik" or name not in tamp.SSIK_ARM_BUILD:
+        why = f"no ssik solver for {name}" if tamp.IK_BACKEND == "ssik" else "tamp's IK backend is not ssik"
+        log(f"[!] {why}: the arm poses come from the gradient IK, the first that is clear.")
+        return None
+    cell = planner.client.robot_cell
+    arm = arms.arm(cell, "arm", config.SUPPORT_GROUP, name)
+    poses = {"held": process_source.pose_from_mm(tool0_mm),
+             "approach": process_source.pose_from_mm(keyframe_store.approach_tool0_from_grasp(tool0_mm))}
+    # ? One world for both poses: they are measured in the same scene, so it is synced once per base, not twice.
+    world = process_planning.PoseWorld(store, process_planning.hold_scene(process, bar), robot_id, arms=["ur_arm"],
+                                       log=lambda *_: None)
+    prefix = f"{robot_id}/"
+    # ? An unsolved hold's arm is at 0 in its scene (`scenes.seeded`).
+    saved = tuple(float(state.robot_configuration[name]) for name in arm.joints)
+    return Placement(arm, {role: {"arm": frame_from_pose(pose)} for role, pose in poses.items()},
+                     {role: np.array(pose.matrix(), dtype=float) for role, pose in poses.items()},
+                     {role: world for role in ROLES},
+                     arms.base_groups(robot_id, cell.robot_model, [arm.joints], state).depends,
+                     lambda part: part[len(prefix):] if part.startswith(prefix) else part,
+                     saved if any(saved) else tuple(float(value) for value in config.SUPPORT_STOW_CONF_6))
+
+
+def chains_at(place: Placement, planner, base_mm):
+    """Every chain of IK branches of a hold at a base (tamp's `placement.chain.chain_table`), nearest `place.near`
+    first.
+
+    `solve_ranked` sorts them by clearance and keeps this order among equals.
+    """
+    from husky_assembly_tamp.placement import chain  # noqa: PLC0415
+    from husky_assembly_tamp.placement.branch import wrapped  # noqa: PLC0415
+
+    table = chain.chain_table(planner, [place.arm], ROLES, place.targets, place.worlds, base_mm, depends=place.depends,
+                              band=RANKING_BAND_M)
+    table.chains.sort(key=lambda found: float(np.linalg.norm(
+        wrapped([found.joints["held"][name] - value for name, value in zip(place.arm.joints, place.near)]))))
+    return table
+
+
+def ssik_miss(urdf, place: Placement, base_mm, chain) -> float:
+    """How far a chain's joints, as ssik gave them, leave the flange from the grasp on this URDF: the largest
+    difference of the two (4, 4) frames, metres and radians. Above `SSIK_FIT`: the solver is another robot's."""
+    from scaffolding_assembly_core.kinematics import link_pose  # noqa: PLC0415
+
+    flange = link_pose(urdf, process_source.pose_from_mm(base_mm), chain.joints["held"], place.arm.end_link)
+    return float(np.max(np.abs(np.array(flange.matrix(), dtype=float) - place.flanges["held"])))
+
+
+def _posed(state, base_mm, joints):
+    """A copy of a planning state with the robot at a base and these joints."""
+    from scaffolding_assembly_core.mirrors.compas import filled  # noqa: PLC0415
+
+    posed = state.copy()
+    support_ik.apply_base_frame_mm(posed, base_mm)
+    posed.robot_configuration = filled(state.robot_configuration, joints)
+    return posed
+
+
+def _solve_ranked(place: Placement, planner, state, cell, base_mm, table, clear: Callable,
+                  log=print) -> Tuple[Optional[Solved], str]:
+    """One base, every IK branch looked at: tamp's `placement.solve.solve_ranked` without a move of the base.
+
+    The chains of `table`, the clearest first (clearer than `RANKING_BAND_M`: in the table's order), each followed by
+    Newton's method from ssik's joints onto the two targets (so the saved joints are exact in PyBullet). One is kept
+    when it stays on its branch, keeps every pair the base can change `config.BASE_NUDGE_CLEARANCE_M` apart, and passes
+    the last checks: approach and grasp on one IK branch, compas_fab's full collision check of both states, and `clear`.
+
+    Args:
+        table: The chains at this base (`placement.chain.chain_table`).
+        clear: Solved -> what the hold collides with while it lasts, [] for nothing.
+
+    Returns:
+        tuple: (the hold, "") or (None, why not).
+    """
+    from husky_assembly_tamp.placement import probe, solve  # noqa: PLC0415
+
+    band, need = RANKING_BAND_M, float(config.BASE_NUDGE_CLEARANCE_M)
+    branch_deg = float(config.BASE_NUDGE_MAX_BRANCH_DEG)
+    kept, said = [], []
+
+    def follow(chain):
+        return probe.ChainProbe(planner, [place.arm], ROLES, place.targets, place.worlds, chain, base_mm,
+                                depends=place.depends, band=band, branch_deg=branch_deg, names=POSES)(np.zeros(3))
+
+    def refused(trial) -> str:
+        # ! A chain goes on at the approach with the branch nearest the grasp's (`placement.chain._nearest`). Where
+        #   that branch does not reach the approach, the nearest is another one (the elbow flipped), and no straight
+        #   move joins the two.
+        name, step = process_source.branch_step([trial.data.joints[role] for role in ROLES])
+        if step > np.radians(branch_deg):
+            return (f"the approach is on another IK branch than the grasp ({name} {np.degrees(step):.0f}° apart): "
+                    f"no straight move joins them")
+        states = [_posed(state, base_mm, trial.data.joints[role]) for role in ROLES]
+        role, why = solve.full_check(planner, dict(zip(ROLES, states)))
+        if role:
+            return f"compas_fab's collision check fails at {POSES[role]} ({(why.splitlines() or [''])[0]})"
+        solved = Solved(np.array(base_mm, dtype=float), *states,
+                        *(support_ik.extract_group_config(posed, config.SUPPORT_GROUP, cell) for posed in states))
+        found = clear(solved)
+        if not found:
+            kept.append(solved)
+        return "; ".join(found)
+
+    def keep(trial, rank) -> str:
+        why = refused(trial)
+        if why:
+            said.append(why)
+            log(f"chain {rank}: {why}.")
+        return "refused" if why else ""
+
+    with session_log.step("follow chains"):
+        found = solve.solve_ranked(table, base_mm, need=need, band=band, follow=follow, keep=keep, short=place.short,
+                                   names=POSES, tries=len(table.chains), caught=session_log.caught, log=log)
+    if found.trial is not None:
+        return kept[-1], ""
+    if found.why in ("collides", "close"):
+        best = max(table.chains, key=lambda chain: chain.lowest(band))
+        role, a, b = best.nearest() or ("held", "?", "?")
+        head = ("every IK branch collides" if found.why == "collides"
+                else f"no IK branch keeps {1000.0 * need:.0f} mm clearance")
+        return None, (f"{head}; the best is {solve.gap_words(best.lowest(band))} ({place.short(a)} <-> "
+                      f"{place.short(b)}, at {POSES[role]})")
+    return None, {"fixed": "the gripper overlaps something at its target",
+                  "reach": "the arm reaches the grasp and its approach on no IK branch"}.get(
+                      found.why, said[-1] if said else "no clear IK branch can be followed onto its targets")
+
+
 def _solve_at(planner, state, cell, base_mm, tool0_mm, collisions: bool,
               clear: Callable) -> Tuple[Optional[Solved], str]:
-    """One base: the arm at the grasp, then at the approach, then `clear`. The hold, or None and why not."""
+    """One base by compas_fab's gradient IK, where `_solve_ranked` cannot run: the arm at the grasp, then at the
+    approach, then `clear`. The hold, or None and why not."""
     held = support_ik.solve_support_ik(planner, state, base_mm, tool0_mm, check_collision=collisions)
     if held is None:
         return None, "no clear arm pose at the grasp"
@@ -173,16 +356,28 @@ def solve_hold(process, store: dict, bar: str, planner, state, cell, seed_mm, to
         return searched_bases(arriving, wrist_reach(store, process.robots[robot_id].urdf), seed_mm, tool0_mm, soups,
                               log=log)
 
-    def grasp_hits(base_mm) -> Optional[str]:
-        """What the gripper itself hits at the grasp, "" for nothing; None when the arm does not reach it from here."""
-        held = support_ik.solve_support_ik(planner, state, base_mm, tool0_mm, check_collision=False)
+    def grasp_hits(base_mm, table) -> Optional[str]:
+        """What the gripper itself hits at the grasp, "" for nothing; None when the arm does not reach it from here.
+
+        `table`: the chains at this base; any of them has the gripper at the grasp. None: the gradient IK finds a pose.
+        """
+        if table is not None and table.fixed:
+            return "; ".join(f"{FIXED_AT[role]}: {a} x {b}"
+                             for (role, a, b), _depth in sorted(table.fixed.items(), key=lambda item: item[1]))
+        if table is not None:
+            held = table.chains[0].joints["held"] if table.chains else None
+        else:
+            posed = support_ik.solve_support_ik(planner, state, base_mm, tool0_mm, check_collision=False)
+            group = None if posed is None else support_ik.extract_group_config(posed, config.SUPPORT_GROUP, cell)
+            held = None if group is None else dict(zip(group["joint_names"], group["joint_values"]))
         if held is None:
             return None
-        group = support_ik.extract_group_config(held, config.SUPPORT_GROUP, cell)
         return "; ".join(process_planning.hold_grasp_collisions(
-            process, store, bar, process_source.pose_from_mm(base_mm),
-            dict(zip(group["joint_names"], group["joint_values"])), log=lambda *_: None))
+            process, store, bar, process_source.pose_from_mm(base_mm), held, log=lambda *_: None))
 
+    # * The arm poses at a base: tamp's placement code, Cindy's, where it can run; else the gradient IK.
+    place = placement(process, store, bar, planner, state, tool0_mm, log=log) if collisions else None
+    fit_known = False
     tried, hits = 0, None if collisions else ""
     for label, base_mm in attempts(mode, seed_mm, searched, soups):
         if stop():
@@ -190,7 +385,27 @@ def solve_hold(process, store: dict, bar: str, planner, state, cell, seed_mm, to
         tried += 1
         log(f"trying base ({label}) at ({base_mm[0, 3]:.0f}, {base_mm[1, 3]:.0f}, {base_mm[2, 3]:.0f}) mm ...")
         on_try(label, base_mm)
-        solved, why = _solve_at(planner, state, cell, base_mm, tool0_mm, collisions, clear)
+        table = None
+        if place is not None:
+            try:
+                with session_log.step("rank chains", bar):
+                    table = chains_at(place, planner, base_mm)
+            except Exception as exc:  # noqa: BLE001 -- e.g. this robot's ssik solver is not built: the old way still works
+                session_log.caught(exc)
+                log(f"[!] the IK branches could not be listed ({type(exc).__name__}: {exc}): the arm poses come from "
+                    "the gradient IK, the first that is clear.")
+                place = None
+        if table is not None and table.chains and not fit_known:
+            miss, fit_known = ssik_miss(process.robots[robot_id].urdf, place, base_mm, table.chains[0]), True
+            if miss > SSIK_FIT:
+                log(f"[!] the ssik solver does not fit this robot's URDF (its answer leaves the flange "
+                    f"{1000.0 * miss:.2f} mm off the grasp): the arm poses come from the gradient IK, the first that "
+                    f"is clear.")
+                place = table = None
+        if table is not None:
+            solved, why = _solve_ranked(place, planner, state, cell, base_mm, table, clear, log=log)
+        else:
+            solved, why = _solve_at(planner, state, cell, base_mm, tool0_mm, collisions, clear)
         if solved is not None and collisions:
             why = boxed_in(base_mm)
             if why and label != "seed":
@@ -203,7 +418,7 @@ def solve_hold(process, store: dict, bar: str, planner, state, cell, seed_mm, to
             return solved, ""
         log(f"[x] ({label}) {why}.")
         if hits is None:
-            hits = grasp_hits(base_mm)
+            hits = grasp_hits(base_mm, table)
             if hits:
                 why = f"the gripper itself collides at this grasp, whatever the base ({hits}): pick another grasp"
                 log(f"[X] {why}.")

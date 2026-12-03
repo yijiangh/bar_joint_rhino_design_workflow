@@ -15,8 +15,10 @@ def _configuration():
 
 
 def _chain(distance):
+    found = _configuration()
+    joints = dict(zip(found.joint_names, found.joint_values))
     return SimpleNamespace(distances={("M3", "a", "b"): distance, ("M1", "c", "d"): 0.02},
-                           configurations={role: _configuration() for role in ("M1", "M2", "M3")})
+                           joints={role: dict(joints) for role in ("M1", "M2", "M3")})
 
 
 @pytest.fixture

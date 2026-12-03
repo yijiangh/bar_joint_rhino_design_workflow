@@ -100,6 +100,8 @@ def _reload():
     importlib.reload(config)
     clear_cmd = importlib.reload(_clear_module)
     # ? ik_check imports the planning module inside check_all (it loads PyBullet): reload it only once loaded.
+    if "husky_assembly_tamp.placement" in sys.modules:
+        importlib.reload(sys.modules["husky_assembly_tamp.placement"]).reload_all()
     for name in ("core.process_planning", "core.base_tolerance", "core.base_nudge"):
         if name in sys.modules:
             importlib.reload(sys.modules[name])

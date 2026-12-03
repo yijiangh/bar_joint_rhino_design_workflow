@@ -146,7 +146,8 @@ Rhino doc ──RhinoProcessSource(cache=sc.sticky)──► Process (same Geome
    ├─ support flow (after the grasp pick, which puts the hold into the process)
    │     hold.hold_scenes(process, "<bar>_H") → (start of the closing movement, start of the hold release)
    │     solve in the first: process_planning.hold_solve_state → mirror_for("robots/alice"|"robots/belle"), lent
-   │     support_ik.solve_support_ik(planner, state, base, flange); each base that solves held + approach is
+   │     support_base.solve_hold: the arm's IK branches ranked by tamp's placement code (as Cindy's; the gradient
+   │     support_ik.solve_support_ik only where ssik cannot run); each base that solves held + approach is
    │     checked in the second (hold_release_collisions) before it is accepted  → user text
    │     release_check: the second scene again, report-only, after the accept
    │

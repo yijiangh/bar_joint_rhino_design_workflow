@@ -186,17 +186,36 @@ support pass), with these differences:
 - **Arm at home**: the SRDF's stow pose (`SUPPORT_STOW_CONF_6`). The process has no home for these robots.
 - **The scene while searching** is the moment the gripper closes: Cindy still holds the bar at its assembled pose.
 - **The way out** is also asked where the robot leaves the hold, with what was built meanwhile in place.
-- **Accepting a base**: the arm reaches the grasp and then the approach without a collision, the hold is clear where it
-  is let go, and it is clear at every pose Cindy has while it lasts (`process_planning.hold_collisions`). Cindy's later
-  bars are usually solved before the hold moves.
-- **Approach and grasp on one IK branch**: the approach is solved from the grasp's pose, but the IK starts again from
-  a random pose when that first try fails and may land on another branch (B39 in `261120_tolerance_autosolve`: the
-  elbow flipped, the pan 120° away). No straight move joins the two, so a base where a joint differs by more than
-  `BASE_NUDGE_MAX_BRANCH_DEG` (45°, whole turns left out) does not count.
-- **No collision move and no margin** here: the first base that works is taken.
+- **The arm poses at a base** come from the code Cindy's do (tamp's `placement`, `support_base._solve_ranked`), with
+  one arm and two poses, the grasp and its approach:
+  1. ssik's IK branches of the grasp (up to 8), each going on at the approach with the branch nearest it: a chain;
+  2. both poses of every chain measured with the core's distance check;
+  3. the chain with the largest smallest distance first, followed by Newton's method from ssik's joints onto the two
+     targets. It must stay on its branch and keep every pair the base can change 1 mm apart
+     (`BASE_NUDGE_CLEARANCE_M`, Cindy's rule);
+  4. kept when the approach is on the grasp's branch, compas_fab's full collision check passes on both poses, and
+     the hold is clear where it is let go and at every pose Cindy has while it lasts
+     (`process_planning.hold_collisions`; Cindy's later bars are usually solved before the hold moves). Else the next
+     chain, up to 6.
+- **Chains more than 10 mm clear are equals** (`support_base.RANKING_BAND_M`; Cindy's band is 68 mm). Among equals the
+  one nearest the hold's saved arm pose goes first, so a hold that still works keeps its pose; with none saved, the
+  one nearest the stow pose. A UR's base and upper arm are 15.2 to 15.4 mm apart at every pose, so with a wider band
+  that pair would be the smallest distance of every clear chain and tenths of a millimetre would pick the branch.
+- **Approach and grasp on one IK branch**: no straight move joins two branches, so a chain where a joint differs by
+  more than `BASE_NUDGE_MAX_BRANCH_DEG` (45°, whole turns left out) between the two poses is passed over. It happens:
+  the chain goes on with the branch nearest by plain joint distance, and ssik may give the grasp's branch on another
+  whole turn at the approach (4 of the 24 chains of the six holds in `261120_tolerance_autosolve`).
+- **No move of the base for a chain and no margin** here: the first base with a chain that works is taken.
+- **Where that code cannot run** the two poses come from compas_fab's gradient IK, the first collision-free one, the
+  approach solved from the grasp's pose: with collisions off, with tamp's IK backend not ssik, and when the ssik solver
+  does not fit the robot's URDF (its first answer leaves the flange more than 0.1 mm off the grasp; one line says so).
+  That IK starts again from a random pose when its first try fails and may land on another branch (B39 in
+  `261120_tolerance_autosolve`: the elbow flipped, the pan 120° away); such a base does not count either.
 
 **The grasp can be the problem.** It fixes where the gripper is. When the first base fails, the gripper is checked on its
-own (`hold_grasp_collisions`); if it hits something, the search ends and says so, because no base can help. In
+own: at the grasp and at the approach in the scene the hold is solved in (the overlaps no base changes, the chain
+table's `fixed`), then while the hold lasts (`hold_grasp_collisions`, at the joints of any chain). If it hits something,
+the search ends and says so, because no base can help. In
 export_autosolve_2 Alice's gripper on B47 is 8 mm inside Cindy's right wrist 1.
 
 The picked or saved base is always tried first, as it is, and kept when it works. A missing way out is only printed for

@@ -2848,7 +2848,9 @@ Home itself is the fixed `config.HUSKY_DUAL_ARM_HOME_CONF_12`, never solved.
 
 > ⚠️ **Repo convention** on **real libraries**: `scipy.optimize.linprog` (a linear-program solver) and PyBullet's
 > `getClosestPoints` / `calculateJacobian` are real APIs. The goal (how far the drive may miss the base), the step rules
-> and the branch tests are this repo's (`core.base_tolerance.raise_margin`, `core.base_nudge`).
+> and the branch tests are ours: `husky_assembly_tamp.placement` (the tamp submodule, for one arm or two, so the execution
+> monitor can judge a base the same way). `core.base_nudge` gives it Cindy's three poses, her two arms and the core's
+> distances; `core.base_tolerance` is `placement.tolerance` under this repo's name.
 
 ### What it is
 
@@ -2907,10 +2909,10 @@ sigma.
 
 As the base moves, each arm must still reach its fixed target, on the same branch (the candidate you picked). The
 joints come from Newton's method on PyBullet's forward kinematics and Jacobian, started from the candidate's joints
-(`base_nudge.follow_arm`): 3–4 iterations, about 1 ms per arm. (compas_fab's iterative IK needed ~1000 iterations for
+(`placement.branch.follow_arm`): 3–4 iterations, about 1 ms per arm. (compas_fab's iterative IK needed ~1000 iterations for
 the same precision.) A move is refused when the elbow (q3) or wrist (q5) would flip or straighten into a singular
 pose, the shoulder would flip (the sign of the arm Jacobian's determinant), or a joint would get 45° from the
-candidate's (`base_nudge.branch_change`).
+candidate's (`placement.branch.branch_change`).
 
 ### Two examples
 

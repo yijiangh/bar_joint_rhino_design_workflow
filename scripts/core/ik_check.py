@@ -495,22 +495,22 @@ def base_tolerance_of(process, store: dict, bar_id: str, base_mm, log=print) -> 
     bar = f"bars/{bar_id}"
     robot_id = process.actions[f"{bar_id}_J"].robot
     mirror, movements = process_planning.keyframe_movements(process, store, bar, log=log)
-    configurations, scenes = {}, {}
+    joints, scenes = {}, {}
     for role in base_nudge.ROLES:
         movement = process_planning.movement(process, bar, *process_planning.KEYFRAME_MOVEMENTS[role])
-        joints = movement.target.joints.get(robot_id)
-        if not joints:
+        saved = movement.target.joints.get(robot_id)
+        if not saved:
             raise ValueError(f"no saved joints at {base_nudge.POSES[role]}")
-        configurations[role] = mirror.configuration(joints)
+        joints[role] = base_nudge.joints_of(mirror.configuration(saved))  # ? a joint not saved: as the mirror has it
         scenes[role] = process.scene_at(movement)
     with mirror.lend() as planner:
-        return chain_tolerance(planner, store, robot_id, movements, scenes, configurations, base_mm,
+        return chain_tolerance(planner, store, robot_id, movements, scenes, joints, base_mm,
                                process_planning.home_check(process, store, bar, log=log), log=log)
 
 
-def chain_tolerance(planner, store: dict, robot_id: str, movements, scenes, configurations, base_mm, home_check,
+def chain_tolerance(planner, store: dict, robot_id: str, movements, scenes, joints, base_mm, home_check,
                     log=print) -> tuple:
-    """The tolerance of a base to the drive's error, for one chain of arm poses there (`core.base_tolerance.certify`).
+    """The tolerance of a base to the drive's error, for one chain of arm poses there: tamp's `placement.solve.certify`.
 
     A moved base passes when the chain (approach, assembled, retreat; the bar held as the process has it) can be
     followed there on its own IK branch, every pair the base can change keeps ``config.BASE_NUDGE_CLEARANCE_M``,
@@ -524,48 +524,35 @@ def chain_tolerance(planner, store: dict, robot_id: str, movements, scenes, conf
         robot_id: E.g. "robots/cindy".
         movements: Role -> keyframe movement (`process_planning.keyframe_movements`).
         scenes: Role -> the movement's core scene.
-        configurations: Role -> the robot's full compas configuration of the chain at this base.
+        joints: Role -> {joint name: radians} of the chain at this base, at least both arms' joints.
         base_mm: The base frame (4, 4), mm.
         home_check: `process_planning.home_check` of the bar.
 
     Returns:
         tuple: As `base_tolerance_of`.
     """
-    from husky_assembly_tamp.keyframe import dual_arm_ik
+    from husky_assembly_tamp.placement import solve
+    from husky_assembly_tamp.placement.chain import Chain
 
-    from core import base_nudge, base_tolerance, config
+    from core import base_nudge, config
 
     seed = np.asarray(base_mm, dtype=float)
-    chain = base_nudge.Chain(dict(configurations), {})
     clearance = float(config.BASE_NUDGE_CLEARANCE_M)
     band = clearance + 0.005  # pairs farther than this are not listed (they count as `band`)
     forward_mm, sideways_mm, turn_deg = (float(value) for value in config.BASE_TOLERANCE_SIGMA)
     sigma = (forward_mm, sideways_mm, float(np.radians(turn_deg)))
-    failed = {}  # base frame -> its trial, of every base that failed
-    rcell = planner.client.robot_cell
-    groups = dual_arm_ik.resolve_arm_groups(rcell)
-    arms = [list(rcell.get_configurable_joint_names(group)) for group in groups]
-    moving = base_nudge.base_groups(robot_id, rcell.robot_model, arms, movements["M2"].start_state)
-    probe = base_nudge.ChainProbe(
-        planner, store, robot_id, movements, scenes, chain, seed,
-        snap=lambda point: (np.asarray(point, dtype=float), None), home_check=home_check,
-        depends=moving.depends, groups=groups, band=band, max_mm=np.inf, max_deg=np.inf,
-        branch_deg=float(config.BASE_NUDGE_MAX_BRANCH_DEG), log=log)
+    arms, moving = base_nudge.arms_of(planner, robot_id, movements["M2"].start_state)
+    probe = base_nudge.ChainProbe(planner, store, robot_id, movements, scenes, Chain(dict(joints), {}), seed, arms=arms,
+                                  depends=moving.depends, band=band, home_check=home_check, log=log)
 
-    def check_many(frames) -> list:
-        trials = probe.many([base_nudge.nudge_of(seed, frame, probe.centre_mm, probe.rho_m) for frame in frames])
-        passed = [trial.allowed and trial.lowest(band) >= clearance for trial in trials]
-        failed.update((frame.tobytes(), trial) for frame, trial, ok in zip(frames, trials, passed) if not ok)
-        return passed
-
-    result = base_tolerance.certify(seed, check_many, sigma=sigma)
+    result, failed = solve.certify(probe, clearance, sigma)
     why = ""
     if result.failing is not None:
         # * Where the failing base stands from the saved one, in the base's own axes, so it can be checked by hand.
         local = np.linalg.solve(seed, np.asarray(result.failing, dtype=float))
         turn_deg = float(np.degrees(np.arctan2(local[1, 0], local[0, 0])))
         why = (f"at {local[0, 3]:+.0f} mm forward, {local[1, 3]:+.0f} mm left, turned {turn_deg:+.1f} deg: "
-               + _failure_words(failed[result.failing.tobytes()], band))
+               + _failure_words(failed, band))
     return result, sigma, why
 
 

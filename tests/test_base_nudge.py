@@ -1,4 +1,5 @@
-"""ResolveCollision's base nudge (`core.base_nudge`): the frame, the branch tests, and the whole chain on the planning fixture (ssik through its sidecar; skipped without it)."""
+"""ResolveCollision's base nudge (`core.base_nudge` on tamp's `placement`): the frame, the branch tests, and the whole
+chain on the planning fixture (ssik through its sidecar; skipped without it)."""
 
 from contextlib import contextmanager
 from types import SimpleNamespace
@@ -7,7 +8,9 @@ import numpy as np
 import pytest
 
 from core import base_nudge
-from core.base_nudge import branch_change, frame_at, turn_centre
+from husky_assembly_tamp.placement import solve
+from husky_assembly_tamp.placement.branch import _arm_pose_and_jacobian, branch_change, follow_arm, wrapped
+from husky_assembly_tamp.placement.frame import frame_at, nudge_of, turn_centre
 
 # ---------------------------------------------------------------------------
 # frame_at / turn_centre
@@ -37,8 +40,6 @@ def test_a_turn_keeps_the_centre_where_it_was_and_the_ground_plane():
 
 
 def test_nudge_of_undoes_frame_at():
-    from core.base_nudge import nudge_of
-
     centre = (300.0, 100.0)
     for u in ((0.0, 0.0, 0.0), (0.012, -0.004, 0.0), (-0.003, 0.02, 0.5 * np.radians(4.0))):
         assert np.allclose(nudge_of(SEED, frame_at(SEED, u, centre, 0.5), centre, 0.5), u)
@@ -176,10 +177,9 @@ def _reach_chain(setup, process):
     """At the seed (the world origin), with the planner lent: the clearest chain through the reach pose at assembled.
 
     Yields:
-        SimpleNamespace: planner, movements, scenes, groups (left, right), moving (`BaseGroups`), band (first pass),
+        SimpleNamespace: planner, movements, scenes, arms (left, right), moving (`BaseGroups`), band (first pass),
         table (`ChainTable`), chain.
     """
-    from husky_assembly_tamp.keyframe import dual_arm_ik
     from core.process_planning import KEYFRAME_MOVEMENTS, keyframe_movements, movement
 
     _process, store, reach, _, _rebuild = setup
@@ -188,24 +188,20 @@ def _reach_chain(setup, process):
               for role in base_nudge.ROLES}
     seed = np.eye(4)
     with mirror.lend() as planner:
-        rcell = planner.client.robot_cell
-        groups = dual_arm_ik.resolve_arm_groups(rcell)
-        arms = [list(rcell.get_configurable_joint_names(group)) for group in groups]
-        moving = base_nudge.base_groups("robots/cindy", rcell.robot_model, arms, movements["M2"].start_state)
+        arms, moving = base_nudge.arms_of(planner, "robots/cindy", movements["M2"].start_state)
         band = base_nudge.RANKING_BAND_M
-        table = base_nudge.chain_table(planner, store, "robots/cindy", movements, scenes, seed, moving.depends, band,
-                                       groups)
+        table = base_nudge.chain_table(planner, store, "robots/cindy", movements, scenes, seed, arms=arms,
+                                       depends=moving.depends, band=band)
         # * The bar was built from the reach pose: some chain goes through it.
-        wanted = np.array([reach[name] for joints in arms for name in joints])
+        names = [name for arm in arms for name in arm.joints]
 
         def off(chain):
-            at = np.array([chain.configurations["M2"][name] for joints in arms for name in joints])
-            return np.max(np.abs(base_nudge.wrapped(at - wanted)))
+            return max(abs(wrapped(chain.joints["M2"][name] - reach[name])) for name in names)
 
         through = [chain for chain in table.chains if off(chain) < 1e-3]
         assert through
         chain = max(through, key=lambda chain: chain.lowest(band))
-        yield SimpleNamespace(planner=planner, movements=movements, scenes=scenes, groups=groups, moving=moving,
+        yield SimpleNamespace(planner=planner, movements=movements, scenes=scenes, arms=arms, moving=moving,
                               band=band, table=table, chain=chain, store=store, process=process)
 
 
@@ -215,23 +211,22 @@ def _probe(at, band):
     return base_nudge.ChainProbe(
         at.planner, at.store, "robots/cindy", at.movements, at.scenes, at.chain, np.eye(4),
         snap=lambda point: (np.asarray(point, dtype=float), np.array([0.0, 0.0, 1.0])),
-        home_check=home_check(at.process, at.store, "bars/B1", log=lambda *_: None), depends=at.moving.depends,
-        groups=at.groups, band=band,
-        max_mm=150.0, max_deg=10.0, branch_deg=45.0, log=lambda *_: None)
+        home_check=home_check(at.process, at.store, "bars/B1", log=lambda *_: None), arms=at.arms,
+        depends=at.moving.depends, band=band, max_mm=150.0, max_deg=10.0, branch_deg=45.0, log=lambda *_: None)
 
 
 def _raise(at, aim, **options):
-    """`base_tolerance.raise_margin` on the chain, as RSIKKeyframe runs it: (the probe, what it raised, the trial there)."""
+    """`base_tolerance.raise_margin` on the chain, as RSIKKeyframe runs it: (the probe, what it raised, the trial
+    there)."""
     from core import base_tolerance
     from core.process_planning import home_distances
 
     band = base_nudge.MARGIN_BAND_M
     probe = _probe(at, band)
     home = home_distances(at.process, at.store, "bars/B1", band, log=lambda *_: None)
-    raised = base_tolerance.raise_margin(np.eye(4), lambda frames: probe.limits(frames, 0.001, home), lambda frame: True,
-                                         aim=aim, far=band, max_steps=15, **options)
-    trial = probe(base_nudge.nudge_of(np.eye(4), raised.frame, probe.centre_mm, probe.rho_m))
-    return probe, raised, trial
+    raised = base_tolerance.raise_margin(np.eye(4), lambda frames: probe.limits(frames, 0.001, home),
+                                         lambda frame: True, aim=aim, far=band, max_steps=15, **options)
+    return probe, raised, probe.at([raised.frame])[0]
 
 
 def test_resolve_moves_the_base_off_a_crate_and_its_poses_pass_the_full_check(setup):
@@ -241,8 +236,8 @@ def test_resolve_moves_the_base_off_a_crate_and_its_poses_pass_the_full_check(se
     with _reach_chain(setup, _with_crate(setup)) as at:
         chain, band = at.chain, at.band
         assert not at.table.fixed
-        # * At the seed the crate is the only thing overlapping along the chain (the forearm, maybe the upper arm): 3 mm at
-        #   assembled, deeper at the retreat, where the arms pull back towards it.
+        # * At the seed the crate is the only thing overlapping along the chain (the forearm, maybe the upper arm): 3 mm
+        #   at assembled, deeper at the retreat, where the arms pull back towards it.
         overlaps = {key: round(d, 4) for key, d in chain.distances.items() if d < 0}
         assert all(CRATE in key for key in overlaps), overlaps
         assert overlaps[("M2", FOREARM, CRATE)] == pytest.approx(-0.003, abs=3e-4)
@@ -254,14 +249,14 @@ def test_resolve_moves_the_base_off_a_crate_and_its_poses_pass_the_full_check(se
         assert steps == sorted(steps)  # every kept step raised the estimate
         assert raised.margin.k >= 0.0, raised.margin.key
         assert trial.allowed and trial.lowest(probe.band) >= 0.001
-        moved_mm, turned_deg = probe.moved(base_nudge.nudge_of(np.eye(4), raised.frame, probe.centre_mm, probe.rho_m))
+        moved_mm, turned_deg = probe.moved(nudge_of(np.eye(4), raised.frame, probe.centre_mm, probe.rho_m))
         assert 0.0 < moved_mm <= 150.0 and abs(turned_deg) <= 10.0
-        assert base_nudge.full_check(at.planner, trial.data.states) == ("", "")
+        assert solve.full_check(at.planner, trial.data.states) == ("", "")
 
 
 def test_the_base_moves_off_a_box_and_its_certified_tolerance_grows(setup):
-    """A box 10 mm behind the chassis, nothing overlapping: the base is clear, but may miss its spot by less than a sigma
-    backward. It moves away from the box; the certified tolerance, which the search does not use, grows with the
+    """A box 10 mm behind the chassis, nothing overlapping: the base is clear, but may miss its spot by less than a
+    sigma backward. It moves away from the box; the certified tolerance, which the search does not use, grows with the
     estimate, every pair keeps 1 mm, and the poses pass compas_fab's full check."""
     from core import base_tolerance
     from core.process_planning import home_distances
@@ -275,8 +270,7 @@ def test_the_base_moves_off_a_box_and_its_certified_tolerance_grows(setup):
 
         def certified(frame):
             def check(frames):
-                trials = probe.many([base_nudge.nudge_of(np.eye(4), f, probe.centre_mm, probe.rho_m) for f in frames])
-                return [trial.allowed and trial.lowest(band) >= 0.001 for trial in trials]
+                return [trial.allowed and trial.lowest(band) >= 0.001 for trial in probe.at(frames)]
 
             return base_tolerance.certify(frame, check).k
 
@@ -290,9 +284,9 @@ def test_the_base_moves_off_a_box_and_its_certified_tolerance_grows(setup):
         assert raised.steps > 0
         assert raised.margin.k > before.k + 0.5
         assert certified(raised.frame) > certified(np.eye(4)) + 0.5
-        trial = probe(base_nudge.nudge_of(np.eye(4), raised.frame, probe.centre_mm, probe.rho_m))
+        trial = probe.at([raised.frame])[0]
         assert trial.allowed and trial.lowest(band) >= 0.001
-        assert base_nudge.full_check(at.planner, trial.data.states) == ("", "")
+        assert solve.full_check(at.planner, trial.data.states) == ("", "")
 
 
 def test_the_ranked_solve_finds_a_chain_at_least_as_clear_as_tamps_without_its_collision_checks(setup, monkeypatch):
@@ -309,12 +303,11 @@ def test_the_ranked_solve_finds_a_chain_at_least_as_clear_as_tamps_without_its_c
     monkeypatch.setattr(tamp_config, "IK_BACKEND", "ssik")
     _process, _store, reach, _, rebuild = setup
     with _reach_chain(setup, rebuild(approach=reach, assembled=reach, retreat=reach)) as at:
-        rcell = at.planner.client.robot_cell
         real, calls = at.planner.check_collision, []
         monkeypatch.setattr(at.planner, "check_collision", lambda *a, **k: (calls.append(1), real(*a, **k))[1])
         started = time.perf_counter()
         table = base_nudge.chain_table(at.planner, at.store, "robots/cindy", at.movements, at.scenes, np.eye(4),
-                                       at.moving.depends, at.band, at.groups)
+                                       arms=at.arms, depends=at.moving.depends, band=at.band)
         ranked_s = time.perf_counter() - started
         monkeypatch.setattr(at.planner, "check_collision", real)
         assert calls == []  # branches listed without a single compas_fab collision check
@@ -325,7 +318,7 @@ def test_the_ranked_solve_finds_a_chain_at_least_as_clear_as_tamps_without_its_c
         trial = _probe(SimpleNamespace(**{**vars(at), "chain": best}), at.band)(np.zeros(3))
         assert trial.allowed, (trial.why, trial.detail)
         assert trial.lowest(at.band) >= config.BASE_NUDGE_CLEARANCE_M  # the solve's rule: 1 mm, as ResolveCollision
-        assert base_nudge.full_check(at.planner, trial.data.states) == ("", "")
+        assert solve.full_check(at.planner, trial.data.states) == ("", "")
 
         started = time.perf_counter()
         solved = ik_keyframe.solve_keyframe_chain(
@@ -334,13 +327,11 @@ def test_the_ranked_solve_finds_a_chain_at_least_as_clear_as_tamps_without_its_c
         greedy_s = time.perf_counter() - started
         assert solved is not None
 
-        def joints(state):
-            return np.array([v for group in at.groups for v in base_nudge.group_values(state, group, rcell)])
+        names = [name for arm in at.arms for name in arm.joints]
 
         def same(chain):
-            return all(np.max(np.abs(base_nudge.wrapped(
-                joints(base_nudge.chain_state(at.movements, chain, role, np.eye(4))) - joints(solved[role]))))
-                < np.radians(2.0) for role in base_nudge.ROLES)
+            return all(abs(wrapped(chain.joints[role][name] - solved[role].robot_configuration[name])) < np.radians(2.0)
+                       for role in base_nudge.ROLES for name in names)
 
         greedy = next((c for c in chains if same(c)), None)
         assert greedy is not None  # tamp's chain is one of the ranked ones
@@ -378,22 +369,62 @@ def test_an_arm_is_followed_at_any_heading_of_the_base(setup):
 
     process, _store, *_ = setup
     with _reach_chain(setup, process) as at:
-        rcell = at.planner.client.robot_cell
-        group = at.groups[0]
-        names, end = list(rcell.get_configurable_joint_names(group)), rcell.get_end_effector_link_name(group)
+        names, end = at.arms[0].joints, at.arms[0].end_link
         for degrees in (0.0, 60.0, 90.0, 178.0):
             angle = np.radians(degrees)
             frame = np.eye(4)
             frame[:2, :2] = [[np.cos(angle), -np.sin(angle)], [np.sin(angle), np.cos(angle)]]
-            state = base_nudge.chain_state(at.movements, at.chain, "M2", frame)
-            at.planner.set_robot_cell_state(state)
-            seed = np.array(base_nudge.group_values(state, group, rcell))
+            at.planner.set_robot_cell_state(base_nudge.pose_state(at.movements["M2"], at.chain.joints["M2"], frame))
+            seed = np.array([at.chain.joints["M2"][name] for name in names])
             wanted = seed + np.radians([1.0, -1.0, 1.5, 1.0, -1.0, 2.0])
-            point, rotation, _ = base_nudge._arm_pose_and_jacobian(at.planner.client, names, end, wanted)
+            point, rotation, _ = _arm_pose_and_jacobian(at.planner.client, names, end, wanted)
             target = Frame(point.tolist(), rotation[:, 0].tolist(), rotation[:, 1].tolist())
-            found = base_nudge.follow_arm(at.planner.client, names, end, seed, target)
+            found = follow_arm(at.planner.client, names, end, seed, target)
             assert found is not None, degrees
             assert np.allclose(found[0], wanted, atol=1e-4), degrees
+
+
+def test_a_support_robots_one_arm_goes_through_the_same_code(setup):
+    """tamp's placement for one arm: Alice's chains at her hold's base from her own ssik solver, her saved pose among
+    them, and one followed to a base turned and moved off it, where her flange is still at the grasp."""
+    from core import config, process_planning
+    from husky_assembly_tamp.placement import arms, chain, probe
+    from scaffolding_assembly_core.kinematics import link_pose
+    from scaffolding_assembly_core.geometry import Pose
+    from scaffolding_assembly_core.mirrors.compas import frame_from_pose
+
+    _ssik_or_skip()
+    process, store, _reach, tool0, _rebuild = setup
+    alice, urdf = "robots/alice", process.robots["robots/alice"].urdf
+    saved = process.actions["B1_HR"].movements[0].start.robots[alice]
+    base_mm = np.array(saved.base.matrix())
+    base_mm[:3, 3] *= 1000.0
+    higher = Pose((*tool0.position[:2], tool0.position[2] + 0.03), tool0.orientation)
+    targets = {"held": {"arm": frame_from_pose(tool0)}, "approach": {"arm": frame_from_pose(higher)}}
+    mirror, state = process_planning.hold_solve_state(process, store, "bars/B1", log=lambda *_: None)
+    worlds = {role: process_planning.PoseWorld(store, process_planning.hold_scene(process, "bars/B1"), alice,
+                                               ["ur_arm"], log=lambda *_: None) for role in targets}
+    with mirror.lend() as planner:
+        arm = arms.arm(planner.client.robot_cell, "arm", config.SUPPORT_GROUP, "alice")
+        depends = arms.base_groups(alice, planner.client.robot_cell.robot_model, [arm.joints], state).depends
+        table = chain.chain_table(planner, [arm], list(targets), targets, worlds, base_mm, depends=depends, band=0.05)
+        assert 1 <= len(table.chains) <= 8
+
+        def off(found):
+            return max(abs(wrapped(found.joints["held"][name] - saved.joints[name])) for name in arm.joints)
+
+        mine = min(table.chains, key=off)
+        assert off(mine) < 1e-3
+        followed = probe.ChainProbe(planner, [arm], list(targets), targets, worlds, mine, base_mm, depends=depends,
+                                    band=0.05)
+        here, there = followed.many([np.zeros(3), np.array([0.006, -0.004, 0.01])])
+        assert here.allowed and there.allowed, (here.why, there.why, there.detail)
+        assert here.lowest(0.05) == pytest.approx(mine.lowest(0.05), abs=1e-4)
+        moved = there.data.frame.copy()
+        moved[:3, 3] /= 1000.0
+        flange = link_pose(urdf, Pose.from_matrix(moved), {**saved.joints, **there.data.joints["held"]}, "ur_arm_tool0")
+        assert np.allclose(flange.position, tool0.position, atol=1e-5)
+        assert solve.certify(followed, -1.0)[0].k > 0.0  # ? -1 m: only her reach and her branch limit it
 
 
 def test_many_bases_are_measured_as_the_core_would_with_a_full_sync_each(setup):

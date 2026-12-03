@@ -1,8 +1,8 @@
 """Optional machine-readable log of the IK solves: one JSON line per bar solved (`config.IK_JSON_LOG`).
 
-For each bar: every base tried (position, heading, what came of it, the clearest chains of IK branches there, how far the
-solve moved it, its certified margin), and the chain handed back. Written next to the session log, as ``<session log>_ik.jsonl``, when the
-bar's solve ends. Prints nothing. Fields: ``docs/session_log.md``.
+For each bar: every base tried (position, heading, what came of it, the clearest chains of IK branches there, how far
+the solve moved it, its certified margin), and the chain handed back. Written next to the session log, as
+``<session log>_ik.jsonl``, when the bar's solve ends. Prints nothing. Fields: ``docs/session_log.md``.
 
 Rhino-free (numpy and the standard library).
 
@@ -41,9 +41,9 @@ def base_entry(frame_mm) -> dict:
             "heading_deg": round(float(np.degrees(np.arctan2(frame[1, 0], frame[0, 0]))), 2)}
 
 
-def joints_deg(configuration) -> dict:
-    """The arms' joints of a full robot configuration: {"left": [6], "right": [6]}, shoulder pan to wrist 3."""
-    values = dict(zip(configuration.joint_names, configuration.joint_values))
+def joints_deg(values) -> dict:
+    """The arms' joints of a pose {joint name: radians}, in degrees: {"left": [6], "right": [6]}, shoulder pan to
+    wrist 3."""
     order = ("shoulder_pan", "shoulder_lift", "elbow", "wrist_1", "wrist_2", "wrist_3")
     return {side: [round(float(np.degrees(values[f"{side}_ur_arm_{joint}_joint"])), 2) for joint in order]
             for side in ("left", "right")}
@@ -99,7 +99,7 @@ class Run:
         if chains is not None:
             entry["chain_count"] = len(chains)
             entry["best_chains"] = [{**gap_entry(chain.distances, band),
-                                     "assembled_joints_deg": joints_deg(chain.configurations["M2"])}
+                                     "assembled_joints_deg": joints_deg(chain.joints["M2"])}
                                     for chain in chains[:CHAINS_PER_BASE]]
 
     @_quiet
@@ -122,8 +122,9 @@ class Run:
     def solved(self, states, frame_mm, index: int) -> None:
         """The poses handed back and their base, which is the one tried at `index` in `bases`."""
         self.data["result"] = "solved"
+        found = {role: states[role].robot_configuration for role in _POSES}
         self.data["solved"] = {"label": self.data["bases"][index]["label"], **base_entry(frame_mm), "joints_deg": {
-            _POSES[role]: joints_deg(states[role].robot_configuration) for role in _POSES}}
+            _POSES[role]: joints_deg(dict(zip(found[role].joint_names, found[role].joint_values))) for role in _POSES}}
         self.data["margin"] = self.data["bases"][index].get("margin")
 
     @_quiet

@@ -499,22 +499,18 @@ def arm_check(store: dict, scene: Scene, robot_id: str, margin: float = 0.0, arm
 
 
 def set_base(client, frame_mm) -> None:
-    """Stand the planned robot at a base frame (4, 4), translation in mm: PyBullet's robot body alone.
+    """Stand the planned robot at a base frame (4, 4), translation in mm: PyBullet's robot body alone (tamp's).
 
     What the robot carries is not moved; a `SearchCheck` (`PoseWorld.distances`) poses that itself.
     """
-    import numpy as np
-    import pybullet
+    from husky_assembly_tamp.placement.branch import set_base as stand  # noqa: PLC0415
 
-    matrix = np.array(frame_mm, dtype=float)
-    matrix[:3, 3] /= 1000.0
-    pose = Pose.from_matrix(matrix)
-    pybullet.resetBasePositionAndOrientation(client.robot_puid, pose.position, pose.orientation,
-                                             physicsClientId=client.client_id)
+    stand(client, frame_mm)
 
 
 class PoseWorld:
-    """One pose's scene, synced once, and the robot moved in it: for measuring many bases at that pose.
+    """One pose's scene, synced once, and the robot moved in it: for measuring many bases at that pose. The `World` of
+    tamp's `husky_assembly_tamp.placement`.
 
     Only the robot's base and arm joints are set in PyBullet per base; everything else stays as synced. The distances
     are those of `pose_distances` for the scene with the robot placed there.
@@ -524,8 +520,9 @@ class PoseWorld:
       all the bases of one before the next: alternating costs a sync each time.
     """
 
-    def __init__(self, store: dict, scene: Scene, robot_id: str, log=print):
-        self._store, self._scene, self._robot_id, self._log = store, scene, robot_id, log
+    def __init__(self, store: dict, scene: Scene, robot_id: str, arms: Optional[List[str]] = None, log=print):
+        """`arms`: the arm prefixes, as `arm_check`, e.g. ["ur_arm"] for a support robot; None: both of Cindy's."""
+        self._store, self._scene, self._robot_id, self._arms, self._log = store, scene, robot_id, arms, log
         self._check = self._names = self._margin = self._synced = None
         #: How often the scene was synced.
         self.syncs = 0
@@ -537,13 +534,13 @@ class PoseWorld:
             self._check = None
         if self._check is None or margin != self._margin:
             self._check, self._names, _values = arm_check(self._store, self._scene, self._robot_id, margin,
-                                                          log=self._log, base_moves=True)
+                                                          arms=self._arms, log=self._log, base_moves=True)
             self._margin, self._synced = margin, mirror.client.robot_cell_state
             self.syncs += 1
         return mirror.client
 
     def distances(self, frame_mm, joints: Mapping[str, float], margin: float) -> Dict[Tuple[str, str], float]:
-        """As `pose_distances`, with the robot at this base and these joints (names -> radians, both arms' 12)."""
+        """As `pose_distances`, with the robot at this base and these joints (names -> radians, all its arms')."""
         set_base(self.ready(margin), frame_mm)
         return self._check.distances([float(joints[name]) for name in self._names], signed=True)
 

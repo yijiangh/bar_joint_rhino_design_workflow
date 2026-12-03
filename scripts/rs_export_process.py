@@ -4,8 +4,8 @@
 
 The process comes from `core.process_source.RhinoProcessSource` (bars, halves, ground, obstacles, robots, tools, mates,
 and the actions built from each bar's keyframes) and is written by the core's `write`. Bars without IK are exported
-with `null` bases and joints. `source/` gets the .3dm as last saved and the two registries. Writing needs no
-compas_fab or tamp. It is the only export command.
+with `null` bases and joints. `source/` gets a copy of the document as it is open, saved or not, and the two registries;
+your own .3dm is never written. Writing needs no compas_fab or tamp. It is the only export command.
 
 Before anything is written it checks Cindy's saved poses for wrist 1 closer than `config.OWN_TOOL_MIN_GAP_M` to the tool
 on that arm (`core.process_planning.bar_own_tool_gaps`, the bars CheckIK paints red). That is an error, as a collision:
@@ -23,7 +23,8 @@ state (`process_builder.cut_to_range`); the range goes into `producer.command`.
 
 Then a folder dialog asks for the process folder itself: pick one, or make a new folder; the files go into it. If it
 already holds any of process.json, actions/, meshes/, robots/, runs/, source/, a window offers Overwrite, Pick another
-folder or Cancel export. Other files in it (desktop.ini, ...) are never looked at.
+folder or Cancel export. Other files in it (desktop.ini, ...) are never looked at. A folder whose source/ holds the
+document you have open is refused: the export would replace it.
 
 The MoCap markers travel in `process.json` on their halves. Before anything is written, `core.process_markers` checks
 them: a MoCap half without markers, or a bar the monitor could not fit uniquely (fewer than 3 markers, or a layout that
@@ -68,7 +69,7 @@ from rs_check_process import PROCESS_FOLDER_STICKY_KEY, report_lines  # noqa: E4
 
 
 # What an export puts in the process folder (`doc/process_format.md` §2): the core's `write` makes process.json,
-# actions/, meshes/ and robots/ (emptying actions/*.json and meshes/ first), `_copy_sources` makes source/, and the
+# actions/, meshes/ and robots/ (emptying actions/*.json and meshes/ first), `_write_sources` makes source/, and the
 # export adds an empty runs/ (the monitor's). Anything else in the folder (desktop.ini, notes, ...) is never looked at.
 PROCESS_ENTRIES = ("process.json", "actions", "meshes", "robots", "runs", "source")
 
@@ -136,11 +137,20 @@ def _ask_existing(folder: str, found: list, command: str):
     return chosen[0]
 
 
+def _holds_open_document(folder: str) -> bool:
+    """Is the .3dm open in Rhino inside this folder's source/, which the export replaces?"""
+    if not sc.doc.Path:
+        return False
+    source, document = (os.path.normcase(os.path.realpath(path)) for path in (os.path.join(folder, "source"), sc.doc.Path))
+    return document.startswith(source + os.sep)
+
+
 def _pick_folder(command: str):
     """Ask for the process folder itself (pick one, or make a new folder); None if cancelled.
 
     The files go straight into the picked folder. When it already holds any of `PROCESS_ENTRIES`, a window offers
-    Overwrite, Pick another folder (the folder dialog again) or Cancel export; other files never count.
+    Overwrite, Pick another folder (the folder dialog again) or Cancel export; other files never count. A folder with the
+    open document in its source/ is refused, and the dialog comes again.
 
     Args:
         command: The command name, for the dialog title.
@@ -158,6 +168,12 @@ def _pick_folder(command: str):
         if not folder:
             return None
         start = folder
+        if _holds_open_document(folder):
+            print(f"{command}: {folder} refused: its source/ holds the document you have open.")
+            rs.MessageBox(f"The document you have open is in this folder's source/, which the export replaces:\n\n"
+                          f"{sc.doc.Path}\n\nPick another folder, or save your document somewhere else first.",
+                          _WARNING_BOX, command)
+            continue
         found = [name for name in PROCESS_ENTRIES if os.path.exists(os.path.join(folder, name))]
         if found:
             choice = _ask_existing(folder, found, command)
@@ -169,18 +185,44 @@ def _pick_folder(command: str):
         return folder
 
 
-def _copy_sources(folder: str, config) -> None:
-    """Copy the .3dm as last saved and the joint and tool registries into a fresh `source/` (never read back)."""
+def _write_sources(folder: str, config) -> str:
+    """Fill source/ (never read back): a copy of the open document, as the plan was built from it, and the registries.
+
+    The copy is written by Rhino next to what is there; only then the old files go (a renamed document would otherwise
+    leave its old copy). Your own .3dm, its name and its unsaved changes stay as they are.
+
+    Returns:
+        str: "" when done, else what went wrong, for the history and the box. The plan files are not affected.
+    """
+    import Rhino
+
     source = os.path.join(folder, "source")
-    # * Emptied first: an overwrite from a renamed .3dm would otherwise keep the old copy next to the new one.
-    shutil.rmtree(source, ignore_errors=True)
-    os.makedirs(source, exist_ok=True)
-    paths = [os.path.join(config.SCRIPTS_DIR, "core", "joint_pairs.json"),
-             os.path.join(config.SCRIPTS_DIR, "core", "robotic_tools.json")]
-    if sc.doc.Path and os.path.isfile(sc.doc.Path):
-        paths.append(sc.doc.Path)
-    for path in paths:
-        shutil.copy2(path, source)
+    # ? A document never saved has no name: the folder's.
+    name = os.path.splitext(os.path.basename(sc.doc.Path or f"{os.path.basename(os.path.normpath(folder))}.3dm"))[0]
+    fresh = os.path.join(source, "_writing.3dm")
+    try:
+        os.makedirs(source, exist_ok=True)
+        options = Rhino.FileIO.FileWriteOptions()
+        options.SuppressDialogBoxes = True
+        options.UpdateDocumentPath = False  # ! the open document keeps its name and its "modified" mark
+        options.WriteUserData = True
+        options.IncludeRenderMeshes = False  # ? as Save Small: Rhino makes them again when the file is opened
+        if not sc.doc.Write3dmFile(fresh, options) or not os.path.isfile(fresh):
+            raise OSError("Rhino could not write the copy")
+        for entry in os.listdir(source):
+            path = os.path.join(source, entry)
+            if os.path.isdir(path):
+                shutil.rmtree(path)
+            elif path != fresh:
+                os.remove(path)
+        os.replace(fresh, os.path.join(source, f"{name}.3dm"))
+        for registry in ("joint_pairs.json", "robotic_tools.json"):
+            shutil.copy2(os.path.join(config.SCRIPTS_DIR, "core", registry), source)
+    except Exception as exc:  # noqa: BLE001 -- the plan is written: the export goes on and says so
+        session_log.caught(exc)
+        return (f"NO COPY OF THE RHINO FILE IN source/ ({type(exc).__name__}: {exc}). The plan is not affected, but what is "
+                "in source/ may be from an earlier export. Save your document yourself.")
+    return ""
 
 
 #: The most wrong poses a message box lists; the command history has them all.
@@ -338,8 +380,8 @@ def export(command: str = "RSExportProcess") -> None:
         rs.MessageBox(f"A (file checks) failed: {len(exc.problems)} problem(s).\n\nDetails in the command history.",
                       0, command)
         return
-    with session_log.step("copy sources"):
-        _copy_sources(folder, config)
+    with session_log.step("write source/"):
+        source_problem = _write_sources(folder, config)
     # ? Empty until the monitor records a run there; made here so every process folder has the full layout.
     os.makedirs(os.path.join(folder, "runs"), exist_ok=True)
     with session_log.step("label MoCap markers"):
@@ -356,6 +398,7 @@ def export(command: str = "RSExportProcess") -> None:
     lines += [f"Wrote {folder} in {time.perf_counter() - built:.1f} s: {len(written.bodies)} bodies, "
               f"{len(written.mates)} mates, {len(written.actions)} actions, {n} movements; "
               f"{solved}/{jointing} bars with IK", "A (file checks): passed"] + report_lines(report)
+    lines.append(source_problem or "source/: a copy of the document as it is open now (your own .3dm is not saved)")
     if n_markers:
         lines.append(f"MoCap: {n_markers} markers labelled on layer '{config.LAYER_MOCAP_MARKER_LABELS}'")
     lines += stale_ik_lines(stale)
@@ -368,8 +411,9 @@ def export(command: str = "RSExportProcess") -> None:
     rs.MessageBox((f"{collision_box}\n\n\n" if collision_box else "")
                   + f"Wrote {folder}\n\n{len(written.actions)} actions ({solved}/{jointing} bars with IK), "
                   f"{len(result.problems)} note(s)\nA passed; B {len(report.errors)} error(s), "
-                  f"{len(report.warnings)} warning(s){stale_note}\n\nDetails in the command history.",
-                  _WARNING_BOX if collision_box else 0, command)
+                  f"{len(report.warnings)} warning(s){stale_note}"
+                  + (f"\n\n{source_problem}" if source_problem else "") + "\n\nDetails in the command history.",
+                  _WARNING_BOX if collision_box or source_problem else 0, command)
 
 
 if __name__ == "__main__":

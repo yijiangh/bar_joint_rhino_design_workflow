@@ -639,6 +639,9 @@ three TCP points per side. Then run AssemblyTool mode twice, once per side.
   `process.json`, `actions/`, `meshes/`, `robots/`, `runs/`, `source/`, a window offers **Overwrite** (replaces all
   but `runs/` and `solutions/`, whose content stays), **Pick another folder** (Enter) or **Cancel export** (Esc);
   other files there (e.g. Google Drive's `desktop.ini`) never count. A new folder gets all six, `runs/` empty.
+  `source/` gets a copy of the document **as it is open**, saved or not, without render meshes, and the two registries.
+  Your own .3dm is not saved and keeps its name. A folder whose `source/` holds the document you have open is refused.
+  If the copy cannot be written, the plan is still exported and the final box says so.
   **Right-click**,
   RSCheckProcess: read an existing process folder and print A and B. See `docs/schema2_integration.md`.
 - MoCap markers travel in `process.json`: every MoCap half `joints/<joint id>_mocap` carries its `markers` (label ->
